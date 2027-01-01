@@ -1,0 +1,400 @@
+namespace tlog.format
+
+pub const TLOG_MAGIC: [u8; 8] = b"TLOG\x01\x00\x00\x00"
+pub const TLOG_FOOTER_MAGIC: [u8; 8] = b"TLOGEND\x01"
+pub const WAL_MAGIC: [u8; 4] = b"TWAL"
+
+pub const HEADER_SIZE: u64 = 96
+pub const FOOTER_SIZE: u64 = 44
+pub const BLOCK_META_SIZE: u64 = 42
+pub const WAL_FRAME_HEADER_SIZE: u64 = 20
+pub const WAL_FRAME_TRAILER_SIZE: u64 = 4
+
+pub const MAX_CONV_ID_LEN: u64 = 43
+pub const MAX_WAL_RECORD_BYTES: u64 = 67_108_864
+pub const DEFAULT_BLOCK_STEPS: u64 = 256
+pub const DEFAULT_BLOCK_RAW_CAP: u64 = 524_288
+pub const MAX_BLOCK_STEPS: u64 = 65_535
+pub const DEFAULT_ZSTD_LEVEL: i32 = 9
+pub const POOL_HEADER_SIZE: u64 = 20
+pub const PAGED_POOL_DIR_HEADER_SIZE: u64 = 8
+pub const PAGED_POOL_ENTRY_SIZE: u64 = 16
+pub const DEFAULT_POOL_PAGE_BYTES: u64 = 131_072
+pub const DEFAULT_POOL_DICT_PAGES: u64 = 4
+pub const POOL_PREFIX_DICT_MIN_BYTES: u64 = 131_072
+pub const POOL_PREFIX_DICT_MAX_BYTES: u64 = 16_777_216
+pub const FTS_BLOOM_HEADER_SIZE: u64 = 8
+pub const FTS_BLOOM_MIN_BYTES: u64 = 256
+pub const FTS_BLOOM_MAX_BYTES: u64 = 65_536
+
+pub const FLAG_HAS_COMPACT_PAIR: u32 = 1
+pub const FLAG_HAS_DICT: u32 = 2
+pub const FLAG_HAS_FTS_INDEX: u32 = 4
+pub const FLAG_HAS_LINE_POOL: u32 = 8
+pub const FLAG_POOL_AS_PREFIX_DICT: u32 = 16
+pub const FLAG_FTS_V2_FRONT_CODED: u32 = 32
+pub const FLAG_PAGED_LINE_POOL: u32 = 64
+pub const FLAG_FTS_V3_SKIP: u32 = 128
+pub const FLAG_RECORD_V3_COMPACT: u32 = 256
+pub const FLAG_INDEX_HAS_CRC32C: u32 = 512
+pub const FLAG_FULL_NO_TRAILING_NL: u32 = 1024
+pub const FLAG_COMPACT_NO_TRAILING_NL: u32 = 2048
+
+pub const WAL_FLAG_HAS_COMPACT: u32 = 1
+
+pub const TYPE_BIT_USER_INPUT: u16 = 1
+pub const TYPE_BIT_SYSTEM_MESSAGE: u16 = 2
+pub const TYPE_BIT_PLANNER_RESPONSE: u16 = 4
+pub const TYPE_BIT_GENERIC: u16 = 8
+pub const TYPE_BIT_CHECKPOINT: u16 = 16
+pub const TYPE_BIT_ERROR_MESSAGE: u16 = 32
+pub const TYPE_BIT_OTHER: u16 = 64
+
+pub const SOURCE_BIT_USER_EXPLICIT: u16 = 1
+pub const SOURCE_BIT_SYSTEM_SDK: u16 = 2
+pub const SOURCE_BIT_MODEL: u16 = 4
+pub const SOURCE_BIT_OTHER: u16 = 8
+
+@derive(Copy, Eq, Show)
+pub enum FormatError {
+    Truncated,
+    BadMagic,
+    BadCrc,
+    InvalidField,
+    TooLarge,
+}
+
+@derive(Eq, Show)
+pub struct TlogHeader {
+    pub flags: u32 = 0,
+    pub dict_id: u32 = 0,
+    pub block_count: u64 = 0,
+    pub total_full_lines: u64 = 0,
+    pub total_compact_lines: u64 = 0,
+    pub compacted_wal_seq: u64 = 0,
+    pub conv_id: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub struct TlogFooter {
+    pub index_offset: u64 = 0,
+    pub index_len: u64 = 0,
+    pub fts_offset: u64 = 0,
+    pub fts_len: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolHeader {
+    pub raw_len: u64 = 0,
+    pub comp_len: u64 = 0,
+    pub crc32c: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolPageEntry {
+    pub first_line_id: u32 = 0,
+    pub line_count: u32 = 0,
+    pub raw_len: u32 = 0,
+    pub comp_len: u32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlockMeta {
+    pub file_offset: u64 = 0,
+    pub comp_len: u32 = 0,
+    pub raw_len: u32 = 0,
+    pub first_line: u32 = 0,
+    pub line_count: u16 = 0,
+    pub min_step: u32 = 0,
+    pub max_step: u32 = 0,
+    pub type_bitmask: u16 = 0,
+    pub source_bitmask: u16 = 0,
+    pub tool_bloom: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalFrameHeader {
+    pub wal_seq: u64 = 0,
+    pub flags: u32 = 0,
+    pub raw_len: u32 = 0,
+}
+
+pub fn type_bit_for(t: str) -> u16 {
+    if std.text.eq_ignore_ascii_case(t, "USER_INPUT") { return TYPE_BIT_USER_INPUT }
+    if std.text.eq_ignore_ascii_case(t, "SYSTEM_MESSAGE") { return TYPE_BIT_SYSTEM_MESSAGE }
+    if std.text.eq_ignore_ascii_case(t, "PLANNER_RESPONSE") { return TYPE_BIT_PLANNER_RESPONSE }
+    if std.text.eq_ignore_ascii_case(t, "GENERIC") { return TYPE_BIT_GENERIC }
+    if std.text.eq_ignore_ascii_case(t, "CHECKPOINT") { return TYPE_BIT_CHECKPOINT }
+    if std.text.eq_ignore_ascii_case(t, "ERROR_MESSAGE") { return TYPE_BIT_ERROR_MESSAGE }
+    TYPE_BIT_OTHER
+}
+
+pub fn source_bit_for(s: str) -> u16 {
+    if std.text.eq_ignore_ascii_case(s, "USER_EXPLICIT") { return SOURCE_BIT_USER_EXPLICIT }
+    if std.text.eq_ignore_ascii_case(s, "SYSTEM_SDK") { return SOURCE_BIT_SYSTEM_SDK }
+    if std.text.eq_ignore_ascii_case(s, "MODEL") { return SOURCE_BIT_MODEL }
+    SOURCE_BIT_OTHER
+}
+
+pub fn tool_bloom_bits(name: str) -> u64 {
+    let h = std.hash.fnv1a(name)
+    let b1 = 1u64 << (h & 63u64)
+    let b2 = 1u64 << ((h >> 6u64) & 63u64)
+    let b3 = 1u64 << ((h >> 12u64) & 63u64)
+    b1 | b2 | b3
+}
+
+pub fn tool_bloom_may_contain(bloom: u64, name: str) -> bool {
+    let mask = tool_bloom_bits(name)
+    (bloom & mask) == mask
+}
+
+pub fn TlogHeader.has_compact_pair(h: TlogHeader) -> bool {
+    (h.flags & FLAG_HAS_COMPACT_PAIR) != 0u32
+}
+
+pub fn TlogHeader.has_dict(h: TlogHeader) -> bool {
+    (h.flags & FLAG_HAS_DICT) != 0u32
+}
+
+pub fn TlogHeader.has_fts_index(h: TlogHeader) -> bool {
+    (h.flags & FLAG_HAS_FTS_INDEX) != 0u32
+}
+
+pub fn TlogHeader.has_line_pool(h: TlogHeader) -> bool {
+    (h.flags & FLAG_HAS_LINE_POOL) != 0u32
+}
+
+pub fn TlogHeader.uses_pool_prefix_dict(h: TlogHeader) -> bool {
+    (h.flags & FLAG_POOL_AS_PREFIX_DICT) != 0u32
+}
+
+pub fn TlogHeader.has_fts_v2(h: TlogHeader) -> bool {
+    (h.flags & FLAG_FTS_V2_FRONT_CODED) != 0u32
+}
+
+pub fn TlogHeader.has_paged_line_pool(h: TlogHeader) -> bool {
+    (h.flags & FLAG_PAGED_LINE_POOL) != 0u32
+}
+
+pub fn TlogHeader.has_fts_v3_skip(h: TlogHeader) -> bool {
+    (h.flags & FLAG_FTS_V3_SKIP) != 0u32
+}
+
+pub fn TlogHeader.has_record_v3(h: TlogHeader) -> bool {
+    (h.flags & FLAG_RECORD_V3_COMPACT) != 0u32
+}
+
+pub fn TlogHeader.has_index_crc32c(h: TlogHeader) -> bool {
+    (h.flags & FLAG_INDEX_HAS_CRC32C) != 0u32
+}
+
+pub fn TlogHeader.full_no_trailing_nl(h: TlogHeader) -> bool {
+    (h.flags & FLAG_FULL_NO_TRAILING_NL) != 0u32
+}
+
+pub fn TlogHeader.compact_no_trailing_nl(h: TlogHeader) -> bool {
+    (h.flags & FLAG_COMPACT_NO_TRAILING_NL) != 0u32
+}
+
+pub fn PoolPageEntry.encode_into(e: PoolPageEntry, mut out: std.bytes.Bytes) {
+    out.push_u32_le(e.first_line_id)
+    out.push_u32_le(e.line_count)
+    out.push_u32_le(e.raw_len)
+    out.push_u32_le(e.comp_len)
+}
+
+pub fn PoolPageEntry.decode_at(bytes: [u8], at: u64) -> PoolPageEntry fails { FormatError } {
+    if at > bytes.len() || bytes.len() - at < PAGED_POOL_ENTRY_SIZE {
+        fail FormatError.Truncated
+    }
+    PoolPageEntry {
+        first_line_id: std.bytes.load_u32_le(bytes, at),
+        line_count: std.bytes.load_u32_le(bytes, at + 4u64),
+        raw_len: std.bytes.load_u32_le(bytes, at + 8u64),
+        comp_len: std.bytes.load_u32_le(bytes, at + 12u64),
+    }
+}
+
+pub fn PoolHeader.encode(ph: PoolHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(POOL_HEADER_SIZE)
+    out.push_u64_le(ph.raw_len)
+    out.push_u64_le(ph.comp_len)
+    out.push_u32_le(ph.crc32c)
+    out.into_vec()
+}
+
+pub fn PoolHeader.decode(bytes: [u8]) -> PoolHeader fails { FormatError } {
+    if bytes.len() < POOL_HEADER_SIZE {
+        fail FormatError.Truncated
+    }
+    PoolHeader {
+        raw_len: std.bytes.load_u64_le(bytes, 0),
+        comp_len: std.bytes.load_u64_le(bytes, 8),
+        crc32c: std.bytes.load_u32_le(bytes, 16),
+    }
+}
+
+pub fn TlogHeader.encode(h: TlogHeader) -> Vec<u8> fails { FormatError } {
+    if h.conv_id.len() > MAX_CONV_ID_LEN {
+        fail FormatError.InvalidField
+    }
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    out.push_bytes(TLOG_MAGIC)
+    out.push_u32_le(h.flags)
+    out.push_u32_le(h.dict_id)
+    out.push_u64_le(h.block_count)
+    out.push_u64_le(h.total_full_lines)
+    out.push_u64_le(h.total_compact_lines)
+    out.push_u64_le(h.compacted_wal_seq)
+    out.push_byte(h.conv_id.len().to_u8())
+    out.push_str(h.conv_id)
+    let pad = MAX_CONV_ID_LEN - h.conv_id.len()
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+pub fn TlogHeader.decode(bytes: [u8]) -> TlogHeader fails { FormatError } {
+    if bytes.len() < HEADER_SIZE {
+        fail FormatError.Truncated
+    }
+    if !std.bytes.eq(bytes[0..8], TLOG_MAGIC) {
+        fail FormatError.BadMagic
+    }
+    let want_crc = std.bytes.load_u32_le(bytes, 92)
+    let got_crc = std.hash.crc32c(bytes[0..92])
+    if want_crc != got_crc {
+        fail FormatError.BadCrc
+    }
+    let cid_len = bytes[48].to_u64()
+    if cid_len > MAX_CONV_ID_LEN {
+        fail FormatError.InvalidField
+    }
+    let cid = std.text.from_utf8_slice(bytes[49..(49 + cid_len)]) catch {
+        _ => fail FormatError.InvalidField,
+    }
+    TlogHeader {
+        flags: std.bytes.load_u32_le(bytes, 8),
+        dict_id: std.bytes.load_u32_le(bytes, 12),
+        block_count: std.bytes.load_u64_le(bytes, 16),
+        total_full_lines: std.bytes.load_u64_le(bytes, 24),
+        total_compact_lines: std.bytes.load_u64_le(bytes, 32),
+        compacted_wal_seq: std.bytes.load_u64_le(bytes, 40),
+        conv_id: cid,
+    }
+}
+
+pub fn TlogFooter.encode(f: TlogFooter) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FOOTER_SIZE)
+    out.push_bytes(TLOG_FOOTER_MAGIC)
+    out.push_u64_le(f.index_offset)
+    out.push_u64_le(f.index_len)
+    out.push_u64_le(f.fts_offset)
+    out.push_u64_le(f.fts_len)
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+pub fn TlogFooter.decode(bytes: [u8]) -> TlogFooter fails { FormatError } {
+    if bytes.len() < FOOTER_SIZE {
+        fail FormatError.Truncated
+    }
+    if !std.bytes.eq(bytes[0..8], TLOG_FOOTER_MAGIC) {
+        fail FormatError.BadMagic
+    }
+    let want_crc = std.bytes.load_u32_le(bytes, 40)
+    let got_crc = std.hash.crc32c(bytes[0..40])
+    if want_crc != got_crc {
+        fail FormatError.BadCrc
+    }
+    TlogFooter {
+        index_offset: std.bytes.load_u64_le(bytes, 8),
+        index_len: std.bytes.load_u64_le(bytes, 16),
+        fts_offset: std.bytes.load_u64_le(bytes, 24),
+        fts_len: std.bytes.load_u64_le(bytes, 32),
+    }
+}
+
+pub fn BlockMeta.encode_into(m: BlockMeta, mut out: std.bytes.Bytes) {
+    out.push_u64_le(m.file_offset)
+    out.push_u32_le(m.comp_len)
+    out.push_u32_le(m.raw_len)
+    out.push_u32_le(m.first_line)
+    out.push_u16_le(m.line_count)
+    out.push_u32_le(m.min_step)
+    out.push_u32_le(m.max_step)
+    out.push_u16_le(m.type_bitmask)
+    out.push_u16_le(m.source_bitmask)
+    out.push_u64_le(m.tool_bloom)
+}
+
+pub fn BlockMeta.decode_at(bytes: [u8], at: u64) -> BlockMeta fails { FormatError } {
+    if at > bytes.len() || bytes.len() - at < BLOCK_META_SIZE {
+        fail FormatError.Truncated
+    }
+    BlockMeta {
+        file_offset: std.bytes.load_u64_le(bytes, at),
+        comp_len: std.bytes.load_u32_le(bytes, at + 8),
+        raw_len: std.bytes.load_u32_le(bytes, at + 12),
+        first_line: std.bytes.load_u32_le(bytes, at + 16),
+        line_count: std.bytes.load_u16_le(bytes, at + 20),
+        min_step: std.bytes.load_u32_le(bytes, at + 22),
+        max_step: std.bytes.load_u32_le(bytes, at + 26),
+        type_bitmask: std.bytes.load_u16_le(bytes, at + 30),
+        source_bitmask: std.bytes.load_u16_le(bytes, at + 32),
+        tool_bloom: std.bytes.load_u64_le(bytes, at + 34),
+    }
+}
+
+pub fn encode_wal_frame(wal_seq: u64, flags: u32, payload: [u8]) -> Vec<u8> fails { FormatError } {
+    if payload.len() > MAX_WAL_RECORD_BYTES {
+        fail FormatError.TooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(WAL_FRAME_HEADER_SIZE + payload.len() + WAL_FRAME_TRAILER_SIZE)
+    out.push_bytes(WAL_MAGIC)
+    out.push_u64_le(wal_seq)
+    out.push_u32_le(flags)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+pub fn decode_wal_frame_header(bytes: [u8]) -> WalFrameHeader fails { FormatError } {
+    if bytes.len() < WAL_FRAME_HEADER_SIZE {
+        fail FormatError.Truncated
+    }
+    if !std.bytes.eq(bytes[0..4], WAL_MAGIC) {
+        fail FormatError.BadMagic
+    }
+    let raw_len = std.bytes.load_u32_le(bytes, 16)
+    if raw_len.to_u64() > MAX_WAL_RECORD_BYTES {
+        fail FormatError.TooLarge
+    }
+    WalFrameHeader {
+        wal_seq: std.bytes.load_u64_le(bytes, 4),
+        flags: std.bytes.load_u32_le(bytes, 12),
+        raw_len: raw_len,
+    }
+}
+
+pub fn verify_wal_frame(frame: [u8]) -> (WalFrameHeader, [u8]) from { frame } fails { FormatError } {
+    let hdr = decode_wal_frame_header(frame)?
+    let raw_len = hdr.raw_len.to_u64()
+    if frame.len() < WAL_FRAME_HEADER_SIZE + raw_len + WAL_FRAME_TRAILER_SIZE {
+        fail FormatError.Truncated
+    }
+    let payload_end = WAL_FRAME_HEADER_SIZE + raw_len
+    let want_crc = std.bytes.load_u32_le(frame, payload_end)
+    let got_crc = std.hash.crc32c(frame[0..payload_end])
+    if want_crc != got_crc {
+        fail FormatError.BadCrc
+    }
+    (hdr, frame[WAL_FRAME_HEADER_SIZE..payload_end])
+}

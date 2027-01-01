@@ -1,0 +1,760 @@
+namespace tlog.pool
+
+pub const MIN_POOL_STR_LEN: u64 = 24
+pub const MIN_POOL_LINE_LEN: u64 = 12
+pub const MIN_POOL_LINE_COUNT: u64 = 2
+
+pub struct LinePool {
+    pub raw_bytes: Vec<u8> = [],
+    pub line_offsets: Vec<u32> = [],
+    pub line_lens: Vec<u32> = [],
+    pub id_map: std.Map<str, u64> = std.Map.new(),
+    pub saved_bytes: u64 = 0,
+}
+
+pub struct LinePoolView {
+    pub raw_bytes: Vec<u8> = [],
+    pub line_offsets: Vec<u32> = [],
+    pub line_lens: Vec<u32> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub struct PagedPoolPageMeta {
+    pub entry: tlog.format.PoolPageEntry,
+    pub file_offset: u64,
+}
+
+pub struct PagedPoolCache {
+    pub is_paged: bool = false,
+    pub solid_view: LinePoolView = LinePoolView {},
+    pub pages: Vec<PagedPoolPageMeta> = [],
+    pub dict_page_count: u16 = 0,
+    pub loaded_flags: Vec<u8> = [],
+    pub loaded_pages: Vec<LinePoolView> = [],
+    pub dict_raw_bytes: Vec<u8> = [],
+    pub bytes_decompressed_delta: u64 = 0,
+}
+
+pub fn PagedPoolCache.from_solid(move v: LinePoolView) -> PagedPoolCache {
+    PagedPoolCache {
+        is_paged: false,
+        solid_view: move v,
+    }
+}
+
+pub fn PagedPoolCache.empty() -> PagedPoolCache {
+    PagedPoolCache {}
+}
+
+pub struct LinePoolBuilder {
+    priv counts: std.Map<str, u64>,
+    priv id_map: std.Map<str, u64>,
+    priv raw: std.bytes.Bytes,
+    priv offsets: Vec<u32>,
+    priv lens: Vec<u32>,
+    priv saved_bytes: u64,
+}
+
+pub fn LinePoolBuilder.new() -> LinePoolBuilder {
+    LinePoolBuilder {
+        counts: std.Map.new(),
+        id_map: std.Map.new(),
+        raw: std.bytes.Bytes.new(),
+        offsets: [],
+        lens: [],
+        saved_bytes: 0u64,
+    }
+}
+
+pub fn LinePoolBuilder.count_str(mut b: LinePoolBuilder, s: str) {
+    if s.len() < MIN_POOL_STR_LEN {
+        return
+    }
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n {
+        let nl = std.bytes.find_byte(s, start, n, '\n')
+        let line_len = nl - start
+        if line_len >= MIN_POOL_LINE_LEN {
+            let line = s[start..nl]
+            let idx = b.counts.ensure_str(line, 0u64)
+            b.counts.with_value_mut(idx, |mut cnt| {
+                cnt += 1u64
+            })
+        }
+        if nl >= n {
+            break
+        }
+        start = nl + 1u64
+    }
+}
+
+pub fn LinePoolBuilder.assign_str(mut b: LinePoolBuilder, s: str) {
+    if s.len() < MIN_POOL_STR_LEN {
+        return
+    }
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n {
+        let nl = std.bytes.find_byte(s, start, n, '\n')
+        let line_len = nl - start
+        if line_len >= MIN_POOL_LINE_LEN {
+            let line = s[start..nl]
+            let cnt_opt: Option<u64> = try { Option.Some(b.counts.get_str(line)?) } catch { std.NotFound { .. } => Option.None }
+            if cnt_opt is .Some(cnt) {
+                if cnt >= MIN_POOL_LINE_COUNT && !b.id_map.contains_str(line) {
+                    let id = b.offsets.len()
+                    if !b.offsets.is_empty() {
+                        b.raw.push_byte('\n')
+                    }
+                    let off = b.raw.len()
+                    if off <= 4_294_967_295u64 && line_len <= 4_294_967_295u64 {
+                        b.raw.push_str(line)
+                        b.offsets.push(off.to_u32())
+                        b.lens.push(line_len.to_u32())
+                        b.id_map.insert(line.clone(), id)
+                        b.saved_bytes += (cnt - 1u64) * line_len
+                    }
+                }
+            }
+        }
+        if nl >= n {
+            break
+        }
+        start = nl + 1u64
+    }
+}
+
+pub fn LinePoolBuilder.finish(move b: LinePoolBuilder) -> LinePool {
+    LinePool {
+        raw_bytes: b.raw.into_vec(),
+        line_offsets: b.offsets,
+        line_lens: b.lens,
+        id_map: b.id_map,
+        saved_bytes: b.saved_bytes,
+    }
+}
+
+pub fn build_view_from_raw(move raw_bytes: Vec<u8>) -> LinePoolView {
+    let est = raw_bytes.len() / 48u64 + 16u64
+    let offsets: Vec<u32> = Vec.with_capacity(est)
+    let lens: Vec<u32> = Vec.with_capacity(est)
+    if !raw_bytes.is_empty() {
+        let start: u64 = 0u64
+        let n = raw_bytes.len()
+        while start <= n {
+            let nl = std.bytes.find_byte(raw_bytes, start, n, '\n')
+            offsets.push(start.to_u32())
+            lens.push((nl - start).to_u32())
+            if nl >= n {
+                break
+            }
+            start = nl + 1u64
+        }
+    }
+    LinePoolView {
+        raw_bytes: raw_bytes,
+        line_offsets: offsets,
+        line_lens: lens,
+    }
+}
+
+pub fn build_map_from_raw(raw_bytes: [u8]) -> std.Map<str, u64> {
+    let map: std.Map<str, u64> = std.Map.new()
+    if raw_bytes.is_empty() {
+        return map
+    }
+    let start: u64 = 0u64
+    let n = raw_bytes.len()
+    let id: u64 = 0u64
+    while start <= n {
+        let nl = std.bytes.find_byte(raw_bytes, start, n, '\n')
+        let tres: Result<str, std.Malformed> = try {
+            Result.Ok(std.text.from_utf8_slice(raw_bytes[start..nl])?)
+        } catch {
+            e => Result.Err(e),
+        }
+        if tres is .Ok(line) {
+            if !map.contains_str(line) {
+                map.insert(line.clone(), id)
+            }
+        }
+        id += 1u64
+        if nl >= n {
+            break
+        }
+        start = nl + 1u64
+    }
+    map
+}
+
+pub fn LinePoolView.get_line(v: view LinePoolView, id: u64) -> Option<[u8]> from { v } {
+    if id >= v.line_offsets.len() {
+        return .None
+    }
+    let off = v.line_offsets[id].to_u64()
+    let len = v.line_lens[id].to_u64()
+    if off > v.raw_bytes.len() || len > v.raw_bytes.len() - off {
+        return .None
+    }
+    .Some(v.raw_bytes[off..(off + len)])
+}
+
+pub fn LinePoolView.get_run_span(v: view LinePoolView, start_id: u64, run_len: u64) -> Option<[u8]> from { v } {
+    if run_len == 0u64 || start_id >= v.line_offsets.len() {
+        return .None
+    }
+    let end_id = start_id + run_len - 1u64
+    if end_id >= v.line_offsets.len() {
+        return .None
+    }
+    let s_off = v.line_offsets[start_id].to_u64()
+    let e_off = v.line_offsets[end_id].to_u64() + v.line_lens[end_id].to_u64()
+    if s_off > e_off || e_off > v.raw_bytes.len() {
+        return .None
+    }
+    .Some(v.raw_bytes[s_off..e_off])
+}
+
+pub fn find_page_for_line(pages: Vec<PagedPoolPageMeta>, line_id: u64) -> Option<u64> {
+    if pages.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = pages.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let pe = pages[mid].entry
+        let first = pe.first_line_id.to_u64()
+        let last_excl = first + pe.line_count.to_u64()
+        if line_id < first {
+            hi = mid
+        } else if line_id >= last_excl {
+            lo = mid + 1u64
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+pub fn encode_paged_pool(
+    pool_raw: [u8],
+    line_offsets: Vec<u32>,
+    line_lens: Vec<u32>,
+    page_target_bytes: u64,
+    zstd_level: i32,
+    want_prefix_dict: bool,
+) -> (Vec<u8>, Vec<u8>) needs { tlog.zstd_ffi.ZstdNative } fails { tlog.zstd_ffi.FfiZstdError } {
+    if pool_raw.is_empty() || line_offsets.is_empty() {
+        return ([], [])
+    }
+    let target = if page_target_bytes == 0u64 { tlog.format.DEFAULT_POOL_PAGE_BYTES } else { page_target_bytes }
+    let entries: Vec<tlog.format.PoolPageEntry> = []
+    let pages_comp = std.bytes.Bytes.new()
+    let total_lines = line_offsets.len()
+
+    let cur_first: u64 = 0u64
+    let dict_pages_raw: Vec<Vec<u8>> = []
+    while cur_first < total_lines {
+        let start_byte = line_offsets[cur_first].to_u64()
+        let cur_end = cur_first
+        while cur_end + 1u64 < total_lines {
+            let next_end = line_offsets[cur_end + 1u64].to_u64() + line_lens[cur_end + 1u64].to_u64()
+            if next_end - start_byte > target {
+                break
+            }
+            cur_end += 1u64
+        }
+        let end_byte = line_offsets[cur_end].to_u64() + line_lens[cur_end].to_u64()
+        let page_slice = pool_raw[start_byte..end_byte]
+        let comp = tlog.zstd_ffi.compress(page_slice, zstd_level, tlog.zstd_ffi.LdmMode.Off, 0i32)?
+        entries.push(tlog.format.PoolPageEntry {
+            first_line_id: cur_first.to_u32(),
+            line_count: (cur_end - cur_first + 1u64).to_u32(),
+            raw_len: page_slice.len().to_u32(),
+            comp_len: comp.len().to_u32(),
+        })
+        pages_comp.push_bytes(comp)
+        if want_prefix_dict {
+            dict_pages_raw.push(page_slice.to_vec())
+        }
+        cur_first = cur_end + 1u64
+    }
+
+    let n_pages = entries.len()
+    let dict_page_count: u64 = if want_prefix_dict && n_pages > 0u64 {
+        if n_pages < tlog.format.DEFAULT_POOL_DICT_PAGES { n_pages } else { tlog.format.DEFAULT_POOL_DICT_PAGES }
+    } else {
+        0u64
+    }
+
+    let prefix_buf = std.bytes.Bytes.new()
+    if dict_page_count > 0u64 {
+        let first_dp = n_pages - dict_page_count
+        for k in first_dp..n_pages {
+            if k > first_dp {
+                prefix_buf.push_byte('\n')
+            }
+            prefix_buf.push_bytes(dict_pages_raw[k])
+        }
+    }
+
+    let dir_bytes = std.bytes.Bytes.with_capacity(tlog.format.PAGED_POOL_DIR_HEADER_SIZE + n_pages * tlog.format.PAGED_POOL_ENTRY_SIZE)
+    dir_bytes.push_u32_le(n_pages.to_u32())
+    dir_bytes.push_u16_le(dict_page_count.to_u16())
+    dir_bytes.push_u16_le(0u16)
+    for e in entries {
+        e.encode_into(mut dir_bytes)
+    }
+
+    let body = std.bytes.Bytes.with_capacity(dir_bytes.len() + pages_comp.len())
+    body.push_bytes(dir_bytes.view_of())
+    body.push_bytes(pages_comp.view_of())
+    (body.into_vec(), prefix_buf.into_vec())
+}
+
+pub fn load_paged_pool_page(
+    fd: std.os.Fd,
+    dctx_h: u64,
+    page_idx: u64,
+    mut cache: PagedPoolCache,
+) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    if cache.loaded_flags[page_idx] != 0u8 {
+        return
+    }
+    let pm = cache.pages[page_idx]
+    let comp = std.sys.Fs.read_exact_at(fd, pm.file_offset, pm.entry.comp_len.to_u64()) catch {
+        e => fail tlog.index.IndexError.Io { err: e },
+    }
+    let raw = tlog.zstd_ffi.decompress_ctx(dctx_h, comp, pm.entry.raw_len.to_u64()) catch {
+        e => fail tlog.index.IndexError.FfiZstd { err: e },
+    }
+    if raw.len() != pm.entry.raw_len.to_u64() {
+        fail tlog.index.IndexError.Corrupt { msg: "paged pool page raw length mismatch" }
+    }
+    cache.bytes_decompressed_delta += raw.len()
+    cache.loaded_pages[page_idx] = build_view_from_raw(raw)
+    cache.loaded_flags[page_idx] = 1u8
+}
+
+pub fn ensure_pool_run_loaded(
+    fd: std.os.Fd,
+    dctx_h: u64,
+    start_id: u64,
+    run_len: u64,
+    mut cache: PagedPoolCache,
+) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    if !cache.is_paged || run_len == 0u64 {
+        return
+    }
+    let end_id = start_id + run_len - 1u64
+    let cur_id = start_id
+    while cur_id <= end_id {
+        let .Some(pidx) = find_page_for_line(cache.pages, cur_id) else {
+            fail tlog.index.IndexError.Corrupt { msg: "paged pool line id out of range" }
+        }
+        load_paged_pool_page(fd, dctx_h, pidx, mut cache)?
+        let pe = cache.pages[pidx].entry
+        let next_page_id = pe.first_line_id.to_u64() + pe.line_count.to_u64()
+        cur_id = next_page_id
+    }
+}
+
+pub fn PagedPoolCache.append_run(cache: view PagedPoolCache, start_id: u64, run_len: u64, mut out: std.bytes.Bytes) -> bool {
+    if run_len == 0u64 {
+        return true
+    }
+    if !cache.is_paged {
+        let .Some(span) = cache.solid_view.get_run_span(start_id, run_len) else {
+            return false
+        }
+        out.push_bytes(span)
+        return true
+    }
+    let cur_id = start_id
+    let remaining = run_len
+    let first_chunk = true
+    while remaining > 0u64 {
+        let .Some(pidx) = find_page_for_line(cache.pages, cur_id) else {
+            return false
+        }
+        if cache.loaded_flags[pidx] == 0u8 {
+            return false
+        }
+        let pe = cache.pages[pidx].entry
+        let page_first = pe.first_line_id.to_u64()
+        let avail = page_first + pe.line_count.to_u64() - cur_id
+        let take = if remaining < avail { remaining } else { avail }
+        let local_start = cur_id - page_first
+        let .Some(span) = cache.loaded_pages[pidx].get_run_span(local_start, take) else {
+            return false
+        }
+        if !first_chunk {
+            out.push_byte('\n')
+        }
+        out.push_bytes(span)
+        first_chunk = false
+        cur_id += take
+        remaining -= take
+    }
+    true
+}
+
+pub struct JsonStrSpan {
+    pub start: u64,
+    pub end: u64,
+    pub unescaped: str,
+}
+
+// Find byte-exact verifiable JSON string literals (len >= MIN_POOL_STR_LEN) inside arbitrary raw_json.
+pub fn scan_verified_json_strings(raw_json: [u8]) -> Vec<JsonStrSpan> {
+    let spans: Vec<JsonStrSpan> = []
+    let n = raw_json.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw_json[i] != 34u8 {
+            i += 1u64
+            continue
+        }
+        let s_start = i
+        let j = i + 1u64
+        let closed = false
+        while j < n {
+            let b = raw_json[j]
+            if b == 92u8 {
+                j += 2u64
+            } else if b == 34u8 {
+                closed = true
+                j += 1u64
+                break
+            } else {
+                j += 1u64
+            }
+        }
+        if !closed {
+            break
+        }
+        // Skip JSON object keys (followed immediately by optional whitespace + ':')
+        let k = j
+        while k < n && (raw_json[k] == 32u8 || raw_json[k] == 9u8 || raw_json[k] == 10u8 || raw_json[k] == 13u8) {
+            k += 1u64
+        }
+        let is_key = k < n && raw_json[k] == 58u8
+        let tok_len = j - s_start
+        if !is_key && tok_len >= MIN_POOL_STR_LEN + 2u64 {
+            let tok = raw_json[s_start..j]
+            let p = std.json.Pull.new(tok)
+            let sres: Result<str, std.json.Bad> = try { Result.Ok(p.read_str()?) } catch { e => Result.Err(e) }
+            if sres is .Ok(u) {
+                if p.at_end() && u.len() >= MIN_POOL_STR_LEN {
+                    // Verify exact round-trip of JSON string quoting/escaping before trusting
+                    let w = std.json.Writer.new()
+                    w.str(u)
+                    let re = w.finish_bytes()
+                    if std.bytes.eq(re.view_of(), tok) {
+                        spans.push(JsonStrSpan {
+                            start: s_start,
+                            end: j,
+                            unescaped: u,
+                        })
+                    }
+                }
+            }
+        }
+        i = j
+    }
+    spans
+}
+
+pub fn has_pool_hit(s: str, id_map: std.Map<str, u64>) -> bool {
+    if s.len() < MIN_POOL_STR_LEN || id_map.is_empty() {
+        return false
+    }
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n {
+        let nl = std.bytes.find_byte(s, start, n, '\n')
+        let line_len = nl - start
+        if line_len >= MIN_POOL_LINE_LEN {
+            if id_map.contains_str(s[start..nl]) {
+                return true
+            }
+        }
+        if nl >= n {
+            break
+        }
+        start = nl + 1u64
+    }
+    false
+}
+
+pub fn encode_pooled_str(s: str, id_map: std.Map<str, u64>, mut out: std.bytes.Bytes) -> bool {
+    if !has_pool_hit(s, id_map) {
+        return false
+    }
+    let has_trailing_nl = s.len() > 0u64 && s.byte(s.len() - 1u64) == 10u8
+    let scan_end = if has_trailing_nl { s.len() - 1u64 } else { s.len() }
+
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    while start <= scan_end {
+        let nl = std.bytes.find_byte(s, start, scan_end, '\n')
+        lines.push(s[start..nl].clone())
+        if nl >= scan_end {
+            break
+        }
+        start = nl + 1u64
+    }
+    if has_trailing_nl {
+        lines.push("")
+    }
+
+    let buf = std.bytes.Bytes.new()
+    tlog.record.push_varint(mut buf, lines.len())
+
+    let i: u64 = 0u64
+    let total = lines.len()
+    while i < total {
+        let line = lines[i]
+        let pid_opt: Option<u64> = if line.len() >= MIN_POOL_LINE_LEN {
+            try { Option.Some(id_map.get_str(line)?) } catch { std.NotFound { .. } => Option.None }
+        } else {
+            .None
+        }
+        if pid_opt is .Some(run_start) {
+            let run_len: u64 = 1u64
+            while i + run_len < total {
+                let next_l = lines[i + run_len]
+                let np_opt: Option<u64> = if next_l.len() >= MIN_POOL_LINE_LEN {
+                    try { Option.Some(id_map.get_str(next_l)?) } catch { std.NotFound { .. } => Option.None }
+                } else {
+                    .None
+                }
+                if np_opt is .Some(npid) {
+                    if npid == run_start + run_len {
+                        run_len += 1u64
+                        continue
+                    }
+                }
+                break
+            }
+            buf.push_byte(1u8)
+            tlog.record.push_varint(mut buf, run_start)
+            tlog.record.push_varint(mut buf, run_len)
+            i += run_len
+        } else {
+            buf.push_byte(0u8)
+            tlog.record.push_str_len(mut buf, line)
+            i += 1u64
+        }
+    }
+
+    out.push_bytes(buf.view_of())
+    true
+}
+
+// Coalesced v3 pooled string encoding: merges consecutive unpooled lines into 1 opcode
+// (0u8 + varint(line_count) + varint(byte_len) + raw_utf8_with_newlines) and packs trailing '\n' flag.
+pub fn encode_pooled_str_v3(s: str, id_map: std.Map<str, u64>, mut out: std.bytes.Bytes) -> bool {
+    if !has_pool_hit(s, id_map) {
+        return false
+    }
+    let has_trailing_nl = s.len() > 0u64 && s.byte(s.len() - 1u64) == 10u8
+    let scan_end = if has_trailing_nl { s.len() - 1u64 } else { s.len() }
+
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let pos: u64 = 0u64
+    while pos <= scan_end {
+        let nl = std.bytes.find_byte(s, pos, scan_end, '\n')
+        starts.push(pos)
+        ends.push(nl)
+        if nl >= scan_end {
+            break
+        }
+        pos = nl + 1u64
+    }
+
+    let total = starts.len()
+    let header_val = (total << 1u64) | (if has_trailing_nl { 1u64 } else { 0u64 })
+    tlog.record.push_varint(mut out, header_val)
+
+    let i: u64 = 0u64
+    while i < total {
+        let ls = starts[i]
+        let le = ends[i]
+        let pid_opt: Option<u64> = if le - ls >= MIN_POOL_LINE_LEN {
+            try { Option.Some(id_map.get_str(s[ls..le])?) } catch { std.NotFound { .. } => Option.None }
+        } else {
+            .None
+        }
+        if pid_opt is .Some(run_start) {
+            let run_len: u64 = 1u64
+            while i + run_len < total {
+                let ns = starts[i + run_len]
+                let ne = ends[i + run_len]
+                let np_opt: Option<u64> = if ne - ns >= MIN_POOL_LINE_LEN {
+                    try { Option.Some(id_map.get_str(s[ns..ne])?) } catch { std.NotFound { .. } => Option.None }
+                } else {
+                    .None
+                }
+                if np_opt is .Some(npid) {
+                    if npid == run_start + run_len {
+                        run_len += 1u64
+                        continue
+                    }
+                }
+                break
+            }
+            out.push_byte(1u8)
+            tlog.record.push_varint(mut out, run_start)
+            tlog.record.push_varint(mut out, run_len)
+            i += run_len
+        } else {
+            let lit_start = ls
+            let lit_lines: u64 = 1u64
+            let lit_end = le
+            while i + lit_lines < total {
+                let ns = starts[i + lit_lines]
+                let ne = ends[i + lit_lines]
+                let np_opt: Option<u64> = if ne - ns >= MIN_POOL_LINE_LEN {
+                    try { Option.Some(id_map.get_str(s[ns..ne])?) } catch { std.NotFound { .. } => Option.None }
+                } else {
+                    .None
+                }
+                if np_opt.is_some() {
+                    break
+                }
+                lit_end = ne
+                lit_lines += 1u64
+            }
+            out.push_byte(0u8)
+            tlog.record.push_varint(mut out, lit_lines)
+            tlog.record.push_bytes_len(mut out, s[lit_start..lit_end])
+            i += lit_lines
+        }
+    }
+    true
+}
+
+pub fn decode_pooled_str(mut r: std.bytes.Reader, pool: view PagedPoolCache) -> str fails { tlog.record.RecordError } {
+    let n_lines = tlog.record.read_varint(mut r)?
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0u64
+    while emitted < n_lines {
+        let .Some(op) = r.u8() else { fail tlog.record.RecordError.Corrupt }
+        if op == 1u8 {
+            let start_id = tlog.record.read_varint(mut r)?
+            let run_len = tlog.record.read_varint(mut r)?
+            if run_len == 0u64 || run_len > n_lines - emitted {
+                fail tlog.record.RecordError.Corrupt
+            }
+            if emitted > 0u64 {
+                out.push_byte('\n')
+            }
+            if !pool.append_run(start_id, run_len, mut out) {
+                fail tlog.record.RecordError.Corrupt
+            }
+            emitted += run_len
+        } else if op == 0u8 {
+            let bs = tlog.record.read_bytes_len(mut r)?
+            if emitted > 0u64 {
+                out.push_byte('\n')
+            }
+            out.push_bytes(bs)
+            emitted += 1u64
+        } else {
+            fail tlog.record.RecordError.Corrupt
+        }
+    }
+    out.into_str() catch { std.Malformed { .. } => fail tlog.record.RecordError.Corrupt }
+}
+
+pub fn decode_pooled_str_v3(mut r: std.bytes.Reader, pool: view PagedPoolCache) -> str fails { tlog.record.RecordError } {
+    let header_val = tlog.record.read_varint(mut r)?
+    let has_trailing_nl = (header_val & 1u64) != 0u64
+    let n_lines = header_val >> 1u64
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0u64
+    while emitted < n_lines {
+        let .Some(op) = r.u8() else { fail tlog.record.RecordError.Corrupt }
+        if op == 1u8 {
+            let start_id = tlog.record.read_varint(mut r)?
+            let run_len = tlog.record.read_varint(mut r)?
+            if run_len == 0u64 || run_len > n_lines - emitted {
+                fail tlog.record.RecordError.Corrupt
+            }
+            if emitted > 0u64 {
+                out.push_byte('\n')
+            }
+            if !pool.append_run(start_id, run_len, mut out) {
+                fail tlog.record.RecordError.Corrupt
+            }
+            emitted += run_len
+        } else if op == 0u8 {
+            let lit_lines = tlog.record.read_varint(mut r)?
+            if lit_lines == 0u64 || lit_lines > n_lines - emitted {
+                fail tlog.record.RecordError.Corrupt
+            }
+            let bs = tlog.record.read_bytes_len(mut r)?
+            if emitted > 0u64 {
+                out.push_byte('\n')
+            }
+            out.push_bytes(bs)
+            emitted += lit_lines
+        } else {
+            fail tlog.record.RecordError.Corrupt
+        }
+    }
+    if has_trailing_nl {
+        out.push_byte('\n')
+    }
+    out.into_str() catch { std.Malformed { .. } => fail tlog.record.RecordError.Corrupt }
+}
+
+pub fn load_pooled_str_pages(
+    fd: std.os.Fd,
+    dctx_h: u64,
+    mut r: std.bytes.Reader,
+    is_v3: bool,
+    mut cache: PagedPoolCache,
+) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let n_lines: u64 = if is_v3 {
+        let hv = tlog.record.read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+        hv >> 1u64
+    } else {
+        tlog.record.read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+    }
+    let emitted: u64 = 0u64
+    while emitted < n_lines {
+        let .Some(op) = r.u8() else {
+            fail tlog.index.IndexError.Record { err: tlog.record.RecordError.Corrupt }
+        }
+        if op == 1u8 {
+            let start_id = tlog.record.read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            let run_len = tlog.record.read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            if run_len == 0u64 || run_len > n_lines - emitted {
+                fail tlog.index.IndexError.Record { err: tlog.record.RecordError.Corrupt }
+            }
+            ensure_pool_run_loaded(fd, dctx_h, start_id, run_len, mut cache)?
+            emitted += run_len
+        } else if op == 0u8 {
+            let lit_lines: u64 = if is_v3 {
+                tlog.record.read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            } else {
+                1u64
+            }
+            if lit_lines == 0u64 || lit_lines > n_lines - emitted {
+                fail tlog.index.IndexError.Record { err: tlog.record.RecordError.Corrupt }
+            }
+            let blen = tlog.record.read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            let .Some(_) = r.take(blen) else {
+                fail tlog.index.IndexError.Record { err: tlog.record.RecordError.Corrupt }
+            }
+            emitted += lit_lines
+        } else {
+            fail tlog.index.IndexError.Record { err: tlog.record.RecordError.Corrupt }
+        }
+    }
+}

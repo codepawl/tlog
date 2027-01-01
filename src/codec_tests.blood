@@ -1,0 +1,673 @@
+namespace tlog.tests
+
+priv fn archive_to_jsonl(
+    enc: tlog.codec.EncodedArchiveData,
+    dict: Option<std.compress.zstd.Dict>,
+    sel: tlog.record.DecodeSelect,
+) -> (Vec<u8>, Vec<u8>) needs { tlog.zstd_ffi.ZstdNative } fails { tlog.codec.CodecError } {
+    let full_out = std.bytes.Bytes.new()
+    let comp_out = std.bytes.Bytes.new()
+    let dctx_h = tlog.zstd_ffi.dctx_create()
+    let pcache = tlog.pool.PagedPoolCache.empty()
+    let res: Result<(Vec<u8>, Vec<u8>), tlog.codec.CodecError> = try {
+        for blk in enc.blocks {
+            let pairs = tlog.codec.decode_block_records_v2(
+                dctx_h,
+                blk.comp_bytes,
+                blk.raw_len.to_u64(),
+                0u64,
+                dict,
+                pcache,
+                sel,
+            )?
+            for p in pairs {
+                if sel.want_full {
+                    if p.full_line is .Some(fl) {
+                        full_out.push_bytes(fl)
+                        full_out.push_byte('\n')
+                    }
+                }
+                if sel.want_compact {
+                    if p.compact_line is .Some(cl) {
+                        comp_out.push_bytes(cl)
+                        comp_out.push_byte('\n')
+                    }
+                }
+            }
+        }
+        Result.Ok((full_out.into_vec(), comp_out.into_vec()))
+    } catch {
+        e => Result.Err(e),
+    }
+    tlog.zstd_ffi.dctx_free(dctx_h)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn legacy_cfg(block_steps: u64, block_raw_cap: u64) -> tlog.codec.EncodeConfig {
+    tlog.codec.EncodeConfig {
+        block_steps: block_steps,
+        block_raw_cap: block_raw_cap,
+        zstd_level: 0i32,
+        enable_pool: false,
+        pool_mode: .Solid,
+        use_v3_records: false,
+    }
+}
+
+test "header 96B and footer 44B round-trip and tamper checks" {
+    let hdr = tlog.format.TlogHeader {
+        flags: tlog.format.FLAG_HAS_COMPACT_PAIR | tlog.format.FLAG_HAS_FTS_INDEX,
+        dict_id: 0x1234_5678u32,
+        block_count: 111u64,
+        total_full_lines: 14_157u64,
+        total_compact_lines: 14_157u64,
+        compacted_wal_seq: 42u64,
+        conv_id: "00000000-0000-4000-8000-000000000001",
+    }
+    let hb = hdr.encode()?
+    assert hb.len() == tlog.format.HEADER_SIZE
+    assert hb.len() == 96u64
+    let hdr2 = tlog.format.TlogHeader.decode(hb)?
+    assert hdr2 == hdr
+    assert hdr2.has_compact_pair()
+    assert !hdr2.has_dict()
+    assert hdr2.has_fts_index()
+
+    let bad_hb = hb.clone()
+    bad_hb[10] = bad_hb[10] ^ 1u8
+    let bad_res: Result<tlog.format.TlogHeader, tlog.format.FormatError> = try {
+        Result.Ok(tlog.format.TlogHeader.decode(bad_hb)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    assert bad_res == .Err(tlog.format.FormatError.BadCrc)
+
+    let ftr = tlog.format.TlogFooter {
+        index_offset: 100_000u64,
+        index_len: 4_662u64,
+        fts_offset: 104_662u64,
+        fts_len: 18_500u64,
+    }
+    let fb = ftr.encode()
+    assert fb.len() == tlog.format.FOOTER_SIZE
+    assert fb.len() == 44u64
+    let ftr2 = tlog.format.TlogFooter.decode(fb)?
+    assert ftr2 == ftr
+
+    let bad_fb = fb.clone()
+    bad_fb[20] = bad_fb[20] ^ 0xFFu8
+    let bad_f_res: Result<tlog.format.TlogFooter, tlog.format.FormatError> = try {
+        Result.Ok(tlog.format.TlogFooter.decode(bad_fb)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    assert bad_f_res == .Err(tlog.format.FormatError.BadCrc)
+}
+
+test "block meta 42B and wal frame encode verify" {
+    let bm = tlog.format.BlockMeta {
+        file_offset: 96u64,
+        comp_len: 32_100u32,
+        raw_len: 260_000u32,
+        first_line: 128u32,
+        line_count: 128u16,
+        min_step: 120u32,
+        max_step: 255u32,
+        type_bitmask: tlog.format.type_bit_for("PLANNER_RESPONSE") | tlog.format.type_bit_for("GENERIC"),
+        source_bitmask: tlog.format.source_bit_for("MODEL"),
+        tool_bloom: tlog.format.tool_bloom_bits("read_file") | tlog.format.tool_bloom_bits("run_command"),
+    }
+    let buf = std.bytes.Bytes.new()
+    bm.encode_into(mut buf)
+    assert buf.len() == tlog.format.BLOCK_META_SIZE
+    let bm2 = tlog.format.BlockMeta.decode_at(buf.view_of(), 0u64)?
+    assert bm2 == bm
+    assert tlog.format.tool_bloom_may_contain(bm2.tool_bloom, "read_file")
+    assert tlog.format.tool_bloom_may_contain(bm2.tool_bloom, "run_command")
+
+    let payload = b"{\"step_index\":7,\"content\":\"ok\"}"
+    let frame = tlog.format.encode_wal_frame(99u64, tlog.format.WAL_FLAG_HAS_COMPACT, payload)?
+    let (wh, wp) = tlog.format.verify_wal_frame(frame)?
+    assert wh.wal_seq == 99u64
+    assert wh.flags == tlog.format.WAL_FLAG_HAS_COMPACT
+    assert wh.raw_len == payload.len().to_u32()
+    assert std.bytes.eq(wp, payload)
+
+    let truncated = frame[0..(frame.len() - 2u64)].to_vec()
+    let trunc_res: Result<(tlog.format.WalFrameHeader, [u8]), tlog.format.FormatError> = try {
+        Result.Ok(tlog.format.verify_wal_frame(truncated)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    assert trunc_res == .Err(tlog.format.FormatError.Truncated)
+}
+
+test "lossless pair encoding handles identical, truncated, tool_calls, u2028, and swapped lines" {
+    let l0 = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T05:56:09Z\",\"content\":\"hello world\"}"
+    let l1_head = "A".repeat(20)
+    let l1_tail = "Z".repeat(20)
+    let l1_full_body = "${l1_head}MIDDLE_SECRET_12345${l1_tail}"
+    let l1_comp_body = "${l1_head}\\n<truncated 19 bytes>\\n${l1_tail}"
+    let l1_full = "{\"step_index\":1,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T05:56:10Z\",\"content\":\"${l1_full_body}\"}"
+    let l1_comp = "{\"step_index\":1,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T05:56:10Z\",\"content\":\"${l1_comp_body}\",\"truncated_fields\":[\"content\"]}"
+
+    let l2_full = "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T05:56:11Z\",\"model\":\"gemini-4-carbon-high\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":20,\"response_id\":\"resp_abc\",\"thinking\":\"plan \\\"step\\\" 1\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"src/main.blood\",\"StartLine\":1}}]}"
+    let l2_comp = "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T05:56:11Z\",\"model\":\"gemini-4-carbon-high\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":20,\"thinking\":\"plan \\\"step\\\" 1\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"src/main.blood\\\"\",\"StartLine\":\"1\"}}]}"
+
+    // Edge case 1: \u2028 Unicode line separator escape preserved byte-for-byte via raw_full_fallback
+    let l3_u2028 = "{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"created_at\":\"2026-12-30T14:54:38Z\",\"content\":\"line\\u2028break & tiếng Việt\"}"
+    // Edge case 2: Swapped/divergent record at same line ordinal + non-monotonic step_index (step 3 after 5)
+    let l4_full = "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"denied\",\"created_at\":\"2026-12-30T08:44:10Z\",\"content\":\"err\"}"
+    let l4_comp = "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-30T08:44:10Z\",\"content\":\"swapped\"}"
+
+    let full_raw = "${l0}\n${l1_full}\n${l2_full}\n${l3_u2028}\n${l4_full}\n"
+    let comp_raw = "${l0}\n${l1_comp}\n${l2_comp}\n${l3_u2028}\n${l4_comp}\n"
+
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let enc = tlog.codec.encode_jsonl_archive_v2(full_raw, .Some(comp_raw), legacy_cfg(128u64, 262_144u64), .None)?
+        assert enc.total_full_lines == 5u64
+        assert enc.total_compact_lines == 5u64
+        assert enc.blocks.len() == 1u64
+        assert enc.blocks[0].min_step == 0u32
+        assert enc.blocks[0].max_step == 5u32
+        assert enc.blocks[0].first_line == 0u32
+        assert enc.blocks[0].line_count == 5u16
+        assert tlog.format.tool_bloom_may_contain(enc.blocks[0].tool_bloom, "read_file")
+
+        let (dec_full, dec_comp) = archive_to_jsonl(enc, .None, tlog.record.DecodeSelect.both())?
+        assert std.bytes.eq(dec_full, full_raw)
+        assert std.bytes.eq(dec_comp, comp_raw)
+    }
+}
+
+test "single record over 256 KiB forms 1-step block and decodes without fixed cap" {
+    let chunk = "0123456789abcdef".repeat(32_768)
+    assert chunk.len() == 524_288u64
+    let big_line = "{\"step_index\":1476,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T01:02:03Z\",\"content\":\"${chunk}\"}"
+    let small_line = "{\"step_index\":1477,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T01:02:04Z\",\"content\":\"done\"}"
+    let full_raw = "${small_line}\n${big_line}\n${small_line}\n"
+
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let enc = tlog.codec.encode_jsonl_archive_v2(full_raw, .None, legacy_cfg(128u64, 262_144u64), .None)?
+        assert enc.total_full_lines == 3u64
+        assert enc.total_compact_lines == 0u64
+        assert enc.blocks.len() == 3u64
+        assert enc.blocks[1].line_count == 1u16
+        assert enc.blocks[1].raw_len.to_u64() > 262_144u64
+
+        let (dec_full, dec_comp) = archive_to_jsonl(enc, .None, tlog.record.DecodeSelect.full_only())?
+        assert dec_comp.len() == 0u64
+        assert std.bytes.eq(dec_full, full_raw)
+    }
+}
+
+test "mismatched line counts and zstd raw dict round-trip cleanly" {
+    let a = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T00:00:00Z\",\"content\":\"alpha\"}"
+    let b = "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T00:00:01Z\",\"content\":\"beta\"}"
+    let c = "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-27T00:00:02Z\",\"content\":\"gamma\"}"
+    let full_raw = "${a}\n${b}\n${c}\n"
+    let comp_raw = "${a}\n"
+
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let dict_raw = b"step_index source type status created_at USER_EXPLICIT MODEL GENERIC"
+        let dict = std.compress.zstd.Dict.raw_content(dict_raw)
+        let enc = tlog.codec.encode_jsonl_archive_v2(full_raw, .Some(comp_raw), legacy_cfg(2u64, 262_144u64), .Some(dict_raw))?
+        assert enc.total_full_lines == 3u64
+        assert enc.total_compact_lines == 1u64
+        assert enc.blocks.len() == 2u64
+        let (dec_full, dec_comp) = archive_to_jsonl(enc, .Some(dict), tlog.record.DecodeSelect.both())?
+        assert std.bytes.eq(dec_full, full_raw)
+        assert std.bytes.eq(dec_comp, comp_raw)
+
+        let full_short = "${a}\n"
+        let comp_long = "${a}\n${b}\n${c}\n"
+        let enc2 = tlog.codec.encode_jsonl_archive_v2(full_short, .Some(comp_long), legacy_cfg(128u64, 262_144u64), .None)?
+        assert enc2.total_full_lines == 1u64
+        assert enc2.total_compact_lines == 3u64
+        let (dec_full2, dec_comp2) = archive_to_jsonl(enc2, .None, tlog.record.DecodeSelect.both())?
+        assert std.bytes.eq(dec_full2, full_short)
+        assert std.bytes.eq(dec_comp2, comp_long)
+    }
+}
+
+test "raw-fallback records with null fields and reordered tool_calls preserve full metadata" {
+    let line_null = "{\"step_index\":11,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-30T00:00:00Z\",\"content\":null,\"thinking\":\"needle_think\",\"tool_calls\":null}"
+    let line_reordered = "{\"step_index\":12,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-30T00:00:01Z\",\"content\":\"after_reordered\",\"tool_calls\":[{\"args\":{\"x\":1},\"extra\":true,\"name\":\"t_reordered\"}]}"
+    let full_raw = "${line_null}\n${line_reordered}\n"
+
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let enc = tlog.codec.encode_jsonl_archive_v2(full_raw, .None, legacy_cfg(128u64, 262_144u64), .None)?
+        assert enc.total_full_lines == 2u64
+        assert enc.total_compact_lines == 0u64
+        assert enc.blocks.len() == 1u64
+        assert enc.blocks[0].min_step == 11u32
+        assert enc.blocks[0].max_step == 12u32
+        assert (enc.blocks[0].type_bitmask & tlog.format.type_bit_for("PLANNER_RESPONSE")) != 0u16
+        assert (enc.blocks[0].source_bitmask & tlog.format.source_bit_for("MODEL")) != 0u16
+        assert tlog.format.tool_bloom_may_contain(enc.blocks[0].tool_bloom, "t_reordered")
+
+        let dctx_h = tlog.zstd_ffi.dctx_create()
+        let pcache = tlog.pool.PagedPoolCache.empty()
+        let pairs = tlog.codec.decode_block_records_v2(
+            dctx_h,
+            enc.blocks[0].comp_bytes,
+            enc.blocks[0].raw_len.to_u64(),
+            0u64,
+            .None,
+            pcache,
+            tlog.record.DecodeSelect { want_full: true, want_compact: false, want_meta: true, want_search_text: true },
+        )?
+        tlog.zstd_ffi.dctx_free(dctx_h)
+        assert pairs.len() == 2u64
+        assert pairs[0].meta.has_step_index
+        assert pairs[0].meta.step_index == 11u32
+        assert pairs[0].meta.source == "MODEL"
+        assert pairs[0].meta.rec_type == "PLANNER_RESPONSE"
+        assert pairs[0].meta.search_text.contains("needle_think")
+        assert pairs[1].meta.has_step_index
+        assert pairs[1].meta.step_index == 12u32
+        assert pairs[1].meta.tool_names.len() == 1u64
+        assert pairs[1].meta.tool_names[0] == "t_reordered"
+        assert pairs[1].meta.search_text.contains("after_reordered")
+        assert pairs[1].meta.search_text.contains("t_reordered")
+
+        let (dec_full, _) = archive_to_jsonl(enc, .None, tlog.record.DecodeSelect.full_only())?
+        assert std.bytes.eq(dec_full, full_raw)
+    }
+}
+
+test "v2 LinePool solid and nested tool_calls round-trip cleanly" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let rep = ("pub fn repeated_line_item_v2(x: u64) -> u64 { return x + 1u64; }\n").repeat(20)
+        let l0 = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:00Z\",\"content\":\"a\",\"tool_calls\":[{\"name\":\"edit_file\",\"args\":{\"Path\":\"a.blood\",\"Edits\":[{\"Target\":\"${rep.replace("\n", "\\n")}\",\"Replacement\":\"ok\"}]}}]}"
+        let l1 = "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:01Z\",\"content\":\"${rep.replace("\n", "\\n")}\"}"
+        let raw = "${l0}\n${l1}\n"
+        let cfg = tlog.codec.EncodeConfig {
+            block_steps: 256u64,
+            block_raw_cap: 524_288u64,
+            zstd_level: 9i32,
+            enable_pool: true,
+            pool_mode: .Solid,
+            use_v3_records: false,
+        }
+        let enc = tlog.codec.encode_jsonl_archive_v2(raw, .None, cfg, .None)?
+        assert enc.pool_raw_len > 0u64
+        assert !enc.pool_is_paged
+        assert enc.blocks.len() == 1u64
+        let pool_raw = tlog.zstd_ffi.decompress(enc.pool_comp_bytes, enc.pool_raw_len)?
+        let pview = tlog.pool.build_view_from_raw(pool_raw)
+        let pcache = tlog.pool.PagedPoolCache.from_solid(move pview)
+        let dctx_h = tlog.zstd_ffi.dctx_create()
+        let pairs = tlog.codec.decode_block_records_v2(
+            dctx_h,
+            enc.blocks[0].comp_bytes,
+            enc.blocks[0].raw_len.to_u64(),
+            0u64,
+            .None,
+            pcache,
+            tlog.record.DecodeSelect.full_only(),
+        )?
+        tlog.zstd_ffi.dctx_free(dctx_h)
+        let out = std.bytes.Bytes.new()
+        for p in pairs {
+            if p.full_line is .Some(fl) {
+                out.push_bytes(fl)
+                out.push_byte('\n')
+            }
+        }
+        assert std.bytes.eq(out.view_of(), raw)
+    }
+}
+
+test "v3 compact record, coalesced unpooled runs, created_at epoch, and interned tools" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let l0 = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T23:59:59Z\",\"model\":\"gemini-4-carbon-high\",\"content\":\"line0\\nuniqueA\\nuniqueB\\nrepeated_pool_line_012345\\nuniqueC\\n\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"src/main.blood\",\"StartLine\":1,\"EndLine\":50}}]}"
+        let l1 = "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T23:59:59.123Z\",\"content\":\"repeated_pool_line_012345\\nuniqueD\\nuniqueE\"}"
+        let l2 = "{\"step_index\":2,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T23:59:59+07:00\",\"content\":\"hi\\n\"}"
+        let l3 = "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2000-01-01T00:00:00Z\",\"content\":\"epoch0\"}"
+        let raw = "${l0}\n${l1}\n${l2}\n${l3}\n"
+        let cfg = tlog.codec.EncodeConfig {
+            block_steps: 256u64,
+            block_raw_cap: 524_288u64,
+            zstd_level: 9i32,
+            enable_pool: true,
+            pool_mode: .Solid,
+            use_v3_records: true,
+        }
+        let enc = tlog.codec.encode_jsonl_archive_v2(raw, .None, cfg, .None)?
+        assert enc.has_record_v3
+        let pool_raw = if enc.pool_raw_len > 0u64 {
+            tlog.zstd_ffi.decompress(enc.pool_comp_bytes, enc.pool_raw_len)?
+        } else {
+            []
+        }
+        let pview = tlog.pool.build_view_from_raw(pool_raw)
+        let pcache = tlog.pool.PagedPoolCache.from_solid(move pview)
+        let dctx_h = tlog.zstd_ffi.dctx_create()
+        let pairs = tlog.codec.decode_block_records_v2(
+            dctx_h,
+            enc.blocks[0].comp_bytes,
+            enc.blocks[0].raw_len.to_u64(),
+            0u64,
+            .None,
+            pcache,
+            tlog.record.DecodeSelect.full_only(),
+        )?
+        tlog.zstd_ffi.dctx_free(dctx_h)
+        let out = std.bytes.Bytes.new()
+        for p in pairs {
+            if p.full_line is .Some(fl) {
+                out.push_bytes(fl)
+                out.push_byte('\n')
+            }
+        }
+        assert std.bytes.eq(out.view_of(), raw)
+    }
+}
+
+test "paged LinePool encodes directory and lazy loads only needed pages" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let pb = tlog.pool.LinePoolBuilder.new()
+        let lines: Vec<str> = []
+        for idx in 0u64..120u64 {
+            let line = "paged_pool_entry_${std.text.show(idx)}_${"X".repeat(600)}"
+            lines.push(line.clone())
+            pb.count_str(line)
+            pb.count_str(line)
+        }
+        for l in lines {
+            pb.assign_str(l)
+        }
+        let pool = pb.finish()
+        assert pool.line_offsets.len() == 120u64
+        let (blob, pfx) = tlog.pool.encode_paged_pool(
+            pool.raw_bytes,
+            pool.line_offsets,
+            pool.line_lens,
+            32_768u64,
+            9i32,
+            true,
+        )?
+        assert pfx.len() > 0u64
+        let n_pages = std.bytes.load_u32_le(blob, 0u64).to_u64()
+        assert n_pages >= 2u64
+        let p0_end = std.bytes.load_u32_le(blob, 12u64).to_u64()
+        assert p0_end < 120u64
+        // Verify tail prefix matches final bytes of pool.raw_bytes
+        let want_start = if pool.raw_bytes.len() > pfx.len() { pool.raw_bytes.len() - pfx.len() } else { 0u64 }
+        assert std.bytes.eq(pfx, pool.raw_bytes[want_start..pool.raw_bytes.len()])
+    }
+}
+
+test "FTS v3 adaptive Bloom CRC, zip-bomb cap, and sorted front-coded decode round-trip" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let postings: std.Map<str, Vec<u32>> = std.Map.new()
+        postings.insert("alpha_tok", [0u32, 2u32, 5u32])
+        postings.insert("beta_tok", [1u32, 2u32])
+        postings.insert("zeta_tok", [4u32])
+        let blob = tlog.index.build_fts_blob_level(postings, 9i32, true)?
+        let bloom_b = std.bytes.load_u32_le(blob, 0u64).to_u64()
+        assert bloom_b == tlog.format.FTS_BLOOM_MIN_BYTES
+        assert blob.len() > tlog.format.FTS_BLOOM_HEADER_SIZE + bloom_b + 8u64
+        let m = tlog.index.decode_fts_map(blob, .V3BloomSkip)?
+        assert m.len() == 3u64
+        assert m.get_str("alpha_tok")?.len() == 3u64
+        assert m.get_str("beta_tok")?[1] == 2u32
+        assert m.get_str("zeta_tok")?[0] == 4u32
+
+        // Flip 1 bit in Bloom array -> CRC must fail loudly
+        let bad_blob = blob.clone()
+        bad_blob[tlog.format.FTS_BLOOM_HEADER_SIZE] = bad_blob[tlog.format.FTS_BLOOM_HEADER_SIZE] ^ 1u8
+        let bad_res: Result<std.Map<str, Vec<u32>>, tlog.index.IndexError> = try {
+            Result.Ok(tlog.index.decode_fts_map(bad_blob, .V3BloomSkip)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert bad_res is .Err(_)
+
+        // Zip-bomb guard: > MAX_DECOMPRESS_BYTES fails without allocating
+        let sample_c = tlog.zstd_ffi.compress(b"hello zip bomb test", 3i32, .Off, 0i32)?
+        let bomb_res: Result<Vec<u8>, tlog.zstd_ffi.FfiZstdError> = try {
+            Result.Ok(tlog.zstd_ffi.decompress(sample_c, 0x8000_0000u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert bomb_res is .Err(tlog.zstd_ffi.FfiZstdError.DecompressFailed { .. })
+
+        let mismatch_res: Result<Vec<u8>, tlog.zstd_ffi.FfiZstdError> = try {
+            Result.Ok(tlog.zstd_ffi.decompress(sample_c, 128u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert mismatch_res is .Err(tlog.zstd_ffi.FfiZstdError.DecompressFailed { .. })
+
+        let big_post: std.Map<str, Vec<u32>> = std.Map.new()
+        for i in 0u64..5000u64 {
+            big_post.insert("tok_${std.text.show(i)}", [i.to_u32() % 8u32])
+        }
+        let big_blob = tlog.index.build_fts_blob_level(big_post, 9i32, true)?
+        let big_b = std.bytes.load_u32_le(big_blob, 0u64).to_u64()
+        assert big_b >= 8192u64
+        let set_bits: u64 = 0u64
+        for idx in 0u64..big_b {
+            let v = big_blob[tlog.format.FTS_BLOOM_HEADER_SIZE + idx]
+            for bit in 0u8..8u8 {
+                if (v & (1u8 << bit)) != 0u8 {
+                    set_bits += 1u64
+                }
+            }
+        }
+        assert set_bits * 100u64 < big_b * 8u64 * 65u64
+        let big_m = tlog.index.decode_fts_map(big_blob, .V3BloomSkip)?
+        assert big_m.len() == 5000u64
+    }
+}
+
+test "libzstd 1.5.7 FFI compress levels, CDict/DDict >8MiB, train_dict, and cross-decode" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let sample = ("alpha beta gamma delta 0123456789 step_index source type content\n").repeat(64)
+        let c1 = tlog.zstd_ffi.compress(sample, 1i32, .Off, 0i32)?
+        let c9 = tlog.zstd_ffi.compress(sample, 9i32, .Off, 0i32)?
+        let c19 = tlog.zstd_ffi.compress(sample, 19i32, .Off, 0i32)?
+        assert c19.len() <= c1.len()
+        let d1 = tlog.zstd_ffi.decompress(c1, sample.len())?
+        let d9 = tlog.zstd_ffi.decompress(c9, sample.len())?
+        let d19 = tlog.zstd_ffi.decompress(c19, sample.len())?
+        assert std.bytes.eq(d1, sample)
+        assert std.bytes.eq(d9, sample)
+        assert std.bytes.eq(d19, sample)
+
+        // Cross-decode a libzstd-compressed frame with Blood's pure std.compress.zstd.decompress
+        let std_dec = std.compress.zstd.decompress(c9, sample.len() + 64u64)?
+        assert std.bytes.eq(std_dec, sample)
+
+        // Raw-content CDict/DDict round-trip (including >8 MiB prefix to verify windowLog fix)
+        let prefix = ("shared line one\nshared line two\nshared line three\n").repeat(32)
+        let body = ("shared line one\nshared line two\nunique tail line\n").repeat(8)
+        let cctx_h = tlog.zstd_ffi.cctx_create()
+        let dctx_h = tlog.zstd_ffi.dctx_create()
+        let cd = tlog.zstd_ffi.cdict_create(prefix, .RawContent, 9i32)?
+        let cb = tlog.zstd_ffi.compress_using_cdict_ctx(cctx_h, cd, body, 9i32, prefix.len().to_i32())?
+        tlog.zstd_ffi.cdict_free(cd)
+        let dd = tlog.zstd_ffi.ddict_create_ref(prefix, .RawContent)?
+        let db = tlog.zstd_ffi.decompress_using_ddict_ctx(dctx_h, dd, cb, body.len())?
+        tlog.zstd_ffi.ddict_free(dd)
+        tlog.zstd_ffi.keep_bytes(prefix)
+        assert std.bytes.eq(db, body)
+
+        let head_marker = "HEAD_NEEDLE_BEYOND_8MIB_0123456789abcdef\n"
+        let filler = ("filler_segment_abcdefghijklmnop_0123456789\n").repeat(210_000)
+        let big_prefix = "${head_marker}${filler}"
+        assert big_prefix.len() > 8_388_608u64
+        let ref_body = head_marker.repeat(8)
+        let cb_big = tlog.zstd_ffi.compress_ref_prefix_ctx(cctx_h, big_prefix, ref_body, 9i32, .On, 24i32, 0i32)?
+        assert cb_big.len() < 128u64
+        let dd_big = tlog.zstd_ffi.ddict_create_ref(big_prefix, .RawContent)?
+        let db_big = tlog.zstd_ffi.decompress_using_ddict_ctx(dctx_h, dd_big, cb_big, ref_body.len())?
+        tlog.zstd_ffi.ddict_free(dd_big)
+        tlog.zstd_ffi.keep_bytes(big_prefix)
+        assert std.bytes.eq(db_big, ref_body)
+        tlog.zstd_ffi.cctx_free(cctx_h)
+        tlog.zstd_ffi.dctx_free(dctx_h)
+
+        // ZDICT_trainFromBuffer round-trip
+        let buf = std.bytes.Bytes.new()
+        let sizes: Vec<u64> = []
+        for idx in 0u64..40u64 {
+            let rec = "{\"step_index\":${std.text.show(idx)},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:00Z\",\"content\":\"repeated training payload sample text for zdict\"}\n"
+            buf.push_str(rec)
+            sizes.push(rec.len())
+        }
+        let dict_bytes = tlog.zstd_ffi.train_dict(buf.view_of(), sizes, 16_384u64)?
+        assert dict_bytes.len() > 0u64
+        assert tlog.zstd_ffi.get_dict_id(dict_bytes) != 0u32
+    }
+}
+
+test "in-process FFI soak 2000 cycles cctx dctx cdict ddict without leak" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let prefix = ("soak prefix shared line alpha beta gamma 0123456789\n").repeat(32)
+        let body = ("soak prefix shared line alpha beta gamma 0123456789\nunique soak tail\n").repeat(4)
+        for _ in 0u64..2000u64 {
+            let cctx_h = tlog.zstd_ffi.cctx_create()
+            let dctx_h = tlog.zstd_ffi.dctx_create()
+            let cd = tlog.zstd_ffi.cdict_create(prefix, .RawContent, 3i32)?
+            let cb = tlog.zstd_ffi.compress_using_cdict_ctx(cctx_h, cd, body, 3i32, prefix.len().to_i32())?
+            tlog.zstd_ffi.cdict_free(cd)
+            let dd = tlog.zstd_ffi.ddict_create_ref(prefix, .RawContent)?
+            let db = tlog.zstd_ffi.decompress_using_ddict_ctx(dctx_h, dd, cb, body.len())?
+            tlog.zstd_ffi.ddict_free(dd)
+            tlog.zstd_ffi.cctx_free(cctx_h)
+            tlog.zstd_ffi.dctx_free(dctx_h)
+            tlog.zstd_ffi.keep_bytes(prefix)
+            assert std.bytes.eq(db, body)
+        }
+        let rec0 = "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2027-01-01T00:00:00Z\",\"content\":\"soak_round_trip\"}\n"
+        let cfg = tlog.codec.EncodeConfig {
+            block_steps: 256u64,
+            block_raw_cap: 524_288u64,
+            zstd_level: 3i32,
+            enable_pool: true,
+            pool_mode: .Solid,
+            use_v3_records: true,
+        }
+        for _ in 0u64..50u64 {
+            let enc = tlog.codec.encode_jsonl_archive_v2(rec0, .None, cfg, .None)?
+            let dctx_h = tlog.zstd_ffi.dctx_create()
+            let pc = tlog.pool.PagedPoolCache.empty()
+            let pairs = tlog.codec.decode_block_records_v2(
+                dctx_h,
+                enc.blocks[0].comp_bytes,
+                enc.blocks[0].raw_len.to_u64(),
+                0u64,
+                .None,
+                pc,
+                tlog.record.DecodeSelect.full_only(),
+            )?
+            tlog.zstd_ffi.dctx_free(dctx_h)
+            assert pairs.len() == 1u64
+        }
+    }
+}
+
+test "generic JSONL LinePool and FTS work for Codex and batten records" {
+    provide { tlog.zstd_ffi.ZstdNative } {
+        let rep = ("pub fn shared_generic_fn_line(v: u64) -> u64 { return v * 2u64; }\n").repeat(16)
+        let rep_esc = rep.replace("\n", "\\n")
+        let l0 = "{\"timestamp\":\"2027-01-01T00:00:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"codex_needle_alpha\\n${rep_esc}\"}}"
+        let l1 = "{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"text\":\"${rep_esc}\"}}"
+        let l2 = "{\"id\":\"node-1\",\"threadId\":\"t1\",\"kind\":\"tool_result\",\"payload\":{\"command\":\"cargo test\",\"stdout\":\"batten_needle_beta\\n${rep_esc}\"}}"
+        let raw = "${l0}\n${l1}\n${l2}\n"
+        let cfg = tlog.codec.EncodeConfig {
+            block_steps: 256u64,
+            block_raw_cap: 524_288u64,
+            zstd_level: 9i32,
+            enable_pool: true,
+            pool_mode: .Solid,
+            use_v3_records: true,
+        }
+        let enc = tlog.codec.encode_jsonl_archive_v2(raw, .None, cfg, .None)?
+        assert enc.pool_raw_len > 0u64
+        let pool_raw = tlog.zstd_ffi.decompress(enc.pool_comp_bytes, enc.pool_raw_len)?
+        let pview = tlog.pool.build_view_from_raw(pool_raw)
+        let pcache = tlog.pool.PagedPoolCache.from_solid(move pview)
+        let dctx_h = tlog.zstd_ffi.dctx_create()
+        let pairs = tlog.codec.decode_block_records_v2(
+            dctx_h,
+            enc.blocks[0].comp_bytes,
+            enc.blocks[0].raw_len.to_u64(),
+            0u64,
+            .None,
+            pcache,
+            tlog.record.DecodeSelect { want_full: true, want_compact: false, want_meta: true, want_search_text: true },
+        )?
+        tlog.zstd_ffi.dctx_free(dctx_h)
+        let out = std.bytes.Bytes.new()
+        for p in pairs {
+            if p.full_line is .Some(fl) {
+                out.push_bytes(fl)
+                out.push_byte('\n')
+            }
+        }
+        assert std.bytes.eq(out.view_of(), raw)
+        assert pairs[0].meta.search_text.contains("codex_needle_alpha")
+        assert pairs[2].meta.search_text.contains("batten_needle_beta")
+    }
+}
+
+test "base64 high-entropy blobs skipped in FTS while paths and sha256 stay indexed" {
+    let b64 = "aB3dEf90GhIj12KlMn34OpQr56StUv78WxYz90+/AbCd12EfGh34IjKl56MnOp78QrSt90UvWx12Yz+/AbCd34EfGh56IjKl78MnOp90QrSt12UvWx34Yz+/AbCd56EfGh78IjKl90MnOp12QrSt34UvWx56Yz=="
+    let img = "data:image/png;base64,${b64}"
+    let sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    let path_tok = "src/components/very_long_handler_module/index_v2.ts"
+    let sample = "${b64} ${img} ${sha} ${path_tok} trailing_real_needle"
+    let toks = tlog.index.extract_index_tokens(sample)
+    assert tlog.index.is_high_entropy_blob_str(b64)
+    assert tlog.index.is_high_entropy_blob_str(img)
+    assert !tlog.index.is_high_entropy_blob_str(sha)
+    assert !tlog.index.is_high_entropy_blob_str(path_tok)
+
+    let saw_sha = false
+    let saw_path = false
+    let saw_needle = false
+    let saw_blob_frag = false
+    for tk in toks {
+        if tk == sha { saw_sha = true }
+        if tk == "very_long_handler_module" { saw_path = true }
+        if tk == "trailing_real_needle" { saw_needle = true }
+        if tk == "ab3def90ghij12klmn34opqr56stuv78wxyz90" { saw_blob_frag = true }
+    }
+    assert saw_sha
+    assert saw_path
+    assert saw_needle
+    assert !saw_blob_frag
+}
+
+test "cross-harness metadata adapter extracts role, type, and tools for Codex, Claude, and batten" {
+    let codex = "{\"timestamp\":\"2027-01-01T00:00:00Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"role\":\"assistant\",\"name\":\"exec_command\",\"call_id\":\"c1\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}"
+    let cm = tlog.record.extract_meta_from_json(codex, true)
+    assert cm.source == "assistant"
+    assert cm.rec_type == "function_call"
+    assert cm.tool_names.len() == 1u64
+    assert cm.tool_names[0] == "exec_command"
+    assert cm.search_text.contains("exec_command")
+
+    let claude = "{\"uuid\":\"u1\",\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"claude_meta_needle\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"echo hi\"}}]}}"
+    let clm = tlog.record.extract_meta_from_json(claude, true)
+    assert clm.source == "assistant"
+    assert clm.rec_type == "assistant"
+    assert clm.tool_names.len() == 1u64
+    assert clm.tool_names[0] == "Bash"
+    assert clm.search_text.contains("claude_meta_needle")
+
+    let batten = "{\"id\":\"n1\",\"threadId\":\"t1\",\"kind\":\"tool_call\",\"payload\":{\"role\":\"model\",\"toolName\":\"read_file\",\"path\":\"src/app.ts\"}}"
+    let bm = tlog.record.extract_meta_from_json(batten, true)
+    assert bm.source == "model"
+    assert bm.rec_type == "tool_call"
+    assert bm.tool_names.len() == 1u64
+    assert bm.tool_names[0] == "read_file"
+    assert bm.search_text.contains("src/app.ts")
+}

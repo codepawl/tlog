@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  blood-ci:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Blood toolchain
+        shell: bash
+        run: |
+          if ! command -v blood >/dev/null 2>&1; then
+            echo "Install Blood 0.0.28+ on runner or configure BLOOD_BIN."
+            exit 1
+          fi
+          blood --version
+
+      - name: Check, lint, test, and build (release)
+        shell: bash
+        run: |
+          blood check package.blood
+          blood lint package.blood
+          blood test --release package.blood
+          mkdir -p build
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            blood build tlog.main --release -o build/tlog.exe package.blood
+          else
+            blood build tlog.main --release -o build/tlog package.blood
+          fi
+
+      - name: Run integration test suite
+        shell: bash
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v

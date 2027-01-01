@@ -1,0 +1,686 @@
+namespace tlog
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: tlog <encode|decode|append|compact|query|verify|inspect|train-dict> [options]")
+    std.sys.Stdio.eprintln("  encode     --full <path> [--compact <path>] --out <archive.tlog> [--conv <id>] [--dict <zdict>] [--block-steps N] [--block-cap BYTES] [--level N] [--pool-mode paged|solid] [--no-pool]")
+    std.sys.Stdio.eprintln("  decode     --in <archive.tlog> [--out-full <path>] [--out-compact <path>] [--dict <zdict>]")
+    std.sys.Stdio.eprintln("  append     --in <archive.tlog> (--full-line <json> | --full-file <path> | --stdin) [--compact-line <json> | --compact-file <path>] [--durable]")
+    std.sys.Stdio.eprintln("  compact    --in <archive.tlog> [--dict <zdict>] [--block-steps N] [--block-cap BYTES] [--level N] [--pool-mode paged|solid] [--no-pool]")
+    std.sys.Stdio.eprintln("  query      --in <dir_or_tlog> [--conv <id>] [--steps a..b] [--lines a..b] [--role r] [--type t] [--tool n] [--keyword s] [--view full|compact] [--limit N] [--offset N] [--dict <zdict>] [--json | --raw]")
+    std.sys.Stdio.eprintln("  verify     --in <archive.tlog> --full <path> [--compact <path>] [--dict <zdict>]")
+    std.sys.Stdio.eprintln("  inspect    --in <archive.tlog> [--json]")
+    std.sys.Stdio.eprintln("  train-dict --in <jsonl_or_dir> --out <corpus.zdict> [--size BYTES]")
+}
+
+priv fn is_uuid_like(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    s.byte(8u64) == 45u8 && s.byte(13u64) == 45u8 && s.byte(18u64) == 45u8 && s.byte(23u64) == 45u8
+}
+
+priv fn clamp_conv_id(s: str) -> str {
+    if s.len() <= tlog.format.MAX_CONV_ID_LEN {
+        return s.clone()
+    }
+    let end = std.text.floor_char_boundary(s, tlog.format.MAX_CONV_ID_LEN)
+    s[0u64..end].clone()
+}
+
+priv fn infer_conv_id(full_path_opt: Option<str>, archive_path: str) -> str {
+    if full_path_opt is .Some(fp) {
+        let norm = fp.replace("\\", "/")
+        let parts = std.text.split(norm, "/")
+        for part in parts {
+            if is_uuid_like(part) {
+                return part.clone()
+            }
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let fname = if std.path.file_name_view_in(flavor, archive_path) is .Some(fv) {
+        fv.to_owned()
+    } else {
+        archive_path
+    }
+    let stem = if fname.ends_with(".tlog") && fname.len() > 5u64 {
+        fname[0u64..(fname.len() - 5u64)].clone()
+    } else {
+        fname.clone()
+    }
+    if stem.is_empty() {
+        return "default"
+    }
+    clamp_conv_id(stem)
+}
+
+priv fn parse_u64_arg(name: str, val: str) -> u64 fails { tlog.index.IndexError } {
+    std.num.parse_u64(val) catch {
+        _ => fail tlog.index.IndexError.InvalidArg { msg: "invalid integer for ${name}: ${val}" },
+    }
+}
+
+priv fn validate_block_steps(val: u64) -> u64 fails { tlog.index.IndexError } {
+    if val == 0u64 || val > tlog.format.MAX_BLOCK_STEPS {
+        fail tlog.index.IndexError.InvalidArg { msg: "--block-steps must be in 1..65535" }
+    }
+    val
+}
+
+priv fn parse_pool_mode(val: str) -> tlog.codec.PoolMode fails { tlog.index.IndexError } {
+    if val == "paged" {
+        return .Paged
+    }
+    if val == "solid" {
+        return .Solid
+    }
+    fail tlog.index.IndexError.InvalidArg { msg: "--pool-mode must be paged or solid" }
+}
+
+priv fn parse_range_u32(name: str, val: str) -> tlog.index.RangeU32 fails { tlog.index.IndexError } {
+    let max_u32 = 4_294_967_295u64
+    let pair: Option<std.text.Pair> = try { Option.Some(std.text.split_once(val, "..")?) } catch { NotFound => Option.None }
+    if pair is .Some(p) {
+        let a = parse_u64_arg(name, p.before)?
+        let b = parse_u64_arg(name, p.after)?
+        if a > max_u32 || b > max_u32 || a > b {
+            fail tlog.index.IndexError.InvalidArg { msg: "invalid range for ${name}: ${val}" }
+        }
+        return tlog.index.RangeU32 { start: a.to_u32(), end: b.to_u32() }
+    }
+    let single = parse_u64_arg(name, val)?
+    if single > max_u32 {
+        fail tlog.index.IndexError.InvalidArg { msg: "value out of u32 range for ${name}: ${val}" }
+    }
+    tlog.index.RangeU32 { start: single.to_u32(), end: single.to_u32() }
+}
+
+priv fn need_val(args: Vec<str>, idx: u64, flag: str) -> str fails { tlog.index.IndexError } {
+    if idx + 1u64 >= args.len() {
+        fail tlog.index.IndexError.InvalidArg { msg: "missing value for ${flag}" }
+    }
+    args[idx + 1u64].clone()
+}
+
+priv fn cmd_encode(args: Vec<str>) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let full_path: Option<str> = .None
+    let compact_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let conv_id: Option<str> = .None
+    let dict_path: Option<str> = .None
+    let block_steps: u64 = tlog.format.DEFAULT_BLOCK_STEPS
+    let block_cap: u64 = tlog.format.DEFAULT_BLOCK_RAW_CAP
+    let zstd_level: i32 = tlog.format.DEFAULT_ZSTD_LEVEL
+    let enable_pool = true
+    let pool_mode_opt: Option<tlog.codec.PoolMode> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--full" {
+            full_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--compact" {
+            compact_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--out" {
+            out_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--conv" {
+            conv_id = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--dict" {
+            dict_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--block-steps" {
+            block_steps = validate_block_steps(parse_u64_arg(a, need_val(args, i, a)?)?)?
+            i += 2u64
+        } else if a == "--block-cap" {
+            block_cap = parse_u64_arg(a, need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--level" {
+            let lv = parse_u64_arg(a, need_val(args, i, a)?)?
+            if lv > 22u64 {
+                fail tlog.index.IndexError.InvalidArg { msg: "--level must be in 0..22" }
+            }
+            zstd_level = lv.to_i32()
+            i += 2u64
+        } else if a == "--pool-mode" {
+            pool_mode_opt = .Some(parse_pool_mode(need_val(args, i, a)?)?)
+            i += 2u64
+        } else if a == "--no-pool" {
+            enable_pool = false
+            i += 1u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for encode: ${a}" }
+        }
+    }
+
+    let .Some(fp) = full_path else { fail tlog.index.IndexError.InvalidArg { msg: "encode requires --full <path>" } }
+    let .Some(op) = out_path else { fail tlog.index.IndexError.InvalidArg { msg: "encode requires --out <archive.tlog>" } }
+    let cid = match conv_id {
+        .Some(c) => {
+            if c.len() > tlog.format.MAX_CONV_ID_LEN {
+                fail tlog.index.IndexError.InvalidArg { msg: "--conv exceeds 43 bytes" }
+            }
+            c
+        },
+        .None => infer_conv_id(.Some(fp.clone()), op),
+    }
+
+    let dict_raw_opt: Option<Vec<u8>> = if dict_path is .Some(dp) {
+        let dr = std.sys.Fs.read(dp) catch { e => fail tlog.index.IndexError.Io { err: e } }
+        let _ = tlog.zstd_ffi.get_dict_id(dr)
+        .Some(dr)
+    } else {
+        .None
+    }
+    let full_bytes = std.sys.Fs.read(fp) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    let comp_bytes_opt: Option<Vec<u8>> = if compact_path is .Some(cp) {
+        .Some(std.sys.Fs.read(cp) catch { e => fail tlog.index.IndexError.Io { err: e } })
+    } else {
+        .None
+    }
+
+    let pool_mode = match pool_mode_opt {
+        .Some(pm) => pm,
+        .None => tlog.codec.PoolMode.Solid,
+    }
+
+    let cfg = tlog.codec.EncodeConfig {
+        block_steps: block_steps,
+        block_raw_cap: block_cap,
+        zstd_level: zstd_level,
+        enable_pool: enable_pool,
+        pool_mode: pool_mode,
+        use_v3_records: zstd_level > 0i32,
+    }
+    let enc = if comp_bytes_opt is .Some(cb) {
+        if dict_raw_opt is .Some(dr) {
+            tlog.codec.encode_jsonl_archive_v2(full_bytes, .Some(cb.view_of()), cfg, .Some(dr.view_of())) catch {
+                e => fail tlog.index.IndexError.Codec { err: e },
+            }
+        } else {
+            tlog.codec.encode_jsonl_archive_v2(full_bytes, .Some(cb.view_of()), cfg, .None) catch {
+                e => fail tlog.index.IndexError.Codec { err: e },
+            }
+        }
+    } else if dict_raw_opt is .Some(dr) {
+        tlog.codec.encode_jsonl_archive_v2(full_bytes, .None, cfg, .Some(dr.view_of())) catch {
+            e => fail tlog.index.IndexError.Codec { err: e },
+        }
+    } else {
+        tlog.codec.encode_jsonl_archive_v2(full_bytes, .None, cfg, .None) catch {
+            e => fail tlog.index.IndexError.Codec { err: e },
+        }
+    }
+    tlog.wal.ensure_parent_dir(op)?
+    tlog.index.write_tlog_archive_v2(
+        op,
+        cid,
+        enc,
+        compact_path.is_some(),
+        0u64,
+    )?
+}
+
+priv fn cmd_decode(args: Vec<str>) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let out_full: Option<str> = .None
+    let out_compact: Option<str> = .None
+    let dict_path: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--out-full" {
+            out_full = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--out-compact" {
+            out_compact = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--dict" {
+            dict_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for decode: ${a}" }
+        }
+    }
+
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "decode requires --in <archive.tlog>" } }
+    if out_full.is_none() && out_compact.is_none() {
+        fail tlog.index.IndexError.InvalidArg { msg: "decode requires --out-full and/or --out-compact" }
+    }
+    tlog.wal.decode_archive_merged_to_files(ip, out_full, out_compact, dict_path)?
+}
+
+priv fn read_lines_from_file(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { tlog.index.IndexError } {
+    let raw = std.sys.Fs.read(path) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    let slices = tlog.codec.split_jsonl_lines(raw)
+    let out: Vec<Vec<u8>> = Vec.with_capacity(slices.len())
+    for s in slices {
+        out.push(s.to_vec())
+    }
+    out
+}
+
+priv fn cmd_append(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let full_line: Option<str> = .None
+    let full_file: Option<str> = .None
+    let use_stdin = false
+    let compact_line: Option<str> = .None
+    let compact_file: Option<str> = .None
+    let conv_id: Option<str> = .None
+    let durable = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--full-line" {
+            full_line = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--full-file" {
+            full_file = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--stdin" {
+            use_stdin = true
+            i += 1u64
+        } else if a == "--compact-line" {
+            compact_line = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--compact-file" {
+            compact_file = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--conv" {
+            conv_id = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--durable" {
+            durable = true
+            i += 1u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for append: ${a}" }
+        }
+    }
+
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "append requires --in <archive.tlog>" } }
+    let mode_count: u64 = 0u64
+    if full_line.is_some() { mode_count += 1u64 }
+    if full_file.is_some() { mode_count += 1u64 }
+    if use_stdin { mode_count += 1u64 }
+    if mode_count != 1u64 {
+        fail tlog.index.IndexError.InvalidArg { msg: "append requires exactly one of --full-line, --full-file, or --stdin" }
+    }
+    if compact_line.is_some() && compact_file.is_some() {
+        fail tlog.index.IndexError.InvalidArg { msg: "--compact-line and --compact-file are mutually exclusive" }
+    }
+
+    let full_lines: Vec<Vec<u8>> = if full_line is .Some(fl) {
+        [std.bytes.of_str(fl)]
+    } else if full_file is .Some(ff) {
+        read_lines_from_file(ff)?
+    } else {
+        let raw_in = std.sys.Stdio.read_all_bytes(tlog.format.MAX_WAL_RECORD_BYTES) catch {
+            e => fail tlog.index.IndexError.Io { err: e },
+        }
+        let slices = tlog.codec.split_jsonl_lines(raw_in.view_of())
+        let out: Vec<Vec<u8>> = Vec.with_capacity(slices.len())
+        for s in slices {
+            out.push(s.to_vec())
+        }
+        out
+    }
+
+    let compact_lines: Option<Vec<Vec<u8>>> = if compact_line is .Some(cl) {
+        .Some([std.bytes.of_str(cl)])
+    } else if compact_file is .Some(cf) {
+        .Some(read_lines_from_file(cf)?)
+    } else {
+        .None
+    }
+
+    let cid = match conv_id {
+        .Some(c) => {
+            if c.len() > tlog.format.MAX_CONV_ID_LEN {
+                fail tlog.index.IndexError.InvalidArg { msg: "--conv exceeds 43 bytes" }
+            }
+            c
+        },
+        .None => infer_conv_id(full_file, ip),
+    }
+
+    let _ = tlog.wal.append_wal_lines(ip, cid, full_lines, compact_lines, durable)?
+}
+
+priv fn cmd_compact(args: Vec<str>) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let dict_path: Option<str> = .None
+    let block_steps: u64 = tlog.format.DEFAULT_BLOCK_STEPS
+    let block_cap: u64 = tlog.format.DEFAULT_BLOCK_RAW_CAP
+    let zstd_level: i32 = tlog.format.DEFAULT_ZSTD_LEVEL
+    let enable_pool = true
+    let pool_mode_opt: Option<tlog.codec.PoolMode> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--dict" {
+            dict_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--block-steps" {
+            block_steps = validate_block_steps(parse_u64_arg(a, need_val(args, i, a)?)?)?
+            i += 2u64
+        } else if a == "--block-cap" {
+            block_cap = parse_u64_arg(a, need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--level" {
+            let lv = parse_u64_arg(a, need_val(args, i, a)?)?
+            if lv > 22u64 {
+                fail tlog.index.IndexError.InvalidArg { msg: "--level must be in 0..22" }
+            }
+            zstd_level = lv.to_i32()
+            i += 2u64
+        } else if a == "--pool-mode" {
+            pool_mode_opt = .Some(parse_pool_mode(need_val(args, i, a)?)?)
+            i += 2u64
+        } else if a == "--no-pool" {
+            enable_pool = false
+            i += 1u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for compact: ${a}" }
+        }
+    }
+
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "compact requires --in <archive.tlog>" } }
+    let pool_mode = match pool_mode_opt {
+        .Some(pm) => pm,
+        .None => tlog.codec.PoolMode.Solid,
+    }
+    let cfg = tlog.codec.EncodeConfig {
+        block_steps: block_steps,
+        block_raw_cap: block_cap,
+        zstd_level: zstd_level,
+        enable_pool: enable_pool,
+        pool_mode: pool_mode,
+        use_v3_records: zstd_level > 0i32,
+    }
+    let _ = tlog.wal.compact_archive(ip, dict_path, cfg)?
+}
+
+priv fn cmd_query(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let dict_path: Option<str> = .None
+    let as_json = false
+    let as_raw = false
+    let q = tlog.index.QuerySpec {}
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--conv" {
+            q.conv_id = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--steps" {
+            q.steps = .Some(parse_range_u32(a, need_val(args, i, a)?)?)
+            i += 2u64
+        } else if a == "--lines" {
+            q.lines = .Some(parse_range_u32(a, need_val(args, i, a)?)?)
+            i += 2u64
+        } else if a == "--role" {
+            q.role = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--type" {
+            q.rec_type = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--tool" {
+            q.tool = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--keyword" {
+            q.keyword = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--view" {
+            let v = need_val(args, i, a)?
+            if v == "full" {
+                q.view = .Full
+            } else if v == "compact" {
+                q.view = .Compact
+            } else {
+                fail tlog.index.IndexError.InvalidArg { msg: "--view must be full or compact" }
+            }
+            i += 2u64
+        } else if a == "--limit" {
+            q.limit = .Some(parse_u64_arg(a, need_val(args, i, a)?)?)
+            i += 2u64
+        } else if a == "--offset" {
+            q.offset = parse_u64_arg(a, need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--dict" {
+            dict_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--raw" {
+            as_raw = true
+            i += 1u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for query: ${a}" }
+        }
+    }
+
+    if as_json && as_raw {
+        fail tlog.index.IndexError.InvalidArg { msg: "--json and --raw are mutually exclusive" }
+    }
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "query requires --in <dir_or_tlog>" } }
+    let res = tlog.wal.query_merged(ip, q, dict_path)?
+    if as_json {
+        let out = tlog.index.format_query_json(res)?
+        let buf = std.bytes.Bytes.from_vec(move out)
+        buf.push_byte('\n')
+        std.sys.Stdio.write_out(buf.view_of()) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    } else {
+        let out = std.bytes.Bytes.new()
+        for m in res.matches {
+            out.push_str(m.record_json)
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    }
+}
+
+priv fn cmd_verify(args: Vec<str>) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let full_path: Option<str> = .None
+    let compact_path: Option<str> = .None
+    let dict_path: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--full" {
+            full_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--compact" {
+            compact_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--dict" {
+            dict_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for verify: ${a}" }
+        }
+    }
+
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "verify requires --in <archive.tlog>" } }
+    let .Some(fp) = full_path else { fail tlog.index.IndexError.InvalidArg { msg: "verify requires --full <path>" } }
+    tlog.wal.verify_archive_streaming(ip, fp, compact_path, dict_path)?
+}
+
+priv fn collect_train_samples(in_path: str, mut buf: std.bytes.Bytes, mut sizes: Vec<u64>) needs { std.sys.Fs } fails { tlog.index.IndexError } {
+    let max_total: u64 = 16_777_216u64
+    let st = std.sys.Fs.lstat(in_path) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    if st.kind == .Dir {
+        let flavor = std.path.host_flavor()
+        let entries = std.sys.Fs.list(in_path) catch { e => fail tlog.index.IndexError.Io { err: e } }
+        for e in entries {
+            if buf.len() >= max_total {
+                break
+            }
+            if e.kind == .File && e.name.ends_with(".jsonl") {
+                let fp = std.path.join_in(flavor, in_path, e.name)
+                let raw = std.sys.Fs.read(fp) catch { err => fail tlog.index.IndexError.Io { err: err } }
+                let lines = tlog.codec.split_jsonl_lines(raw)
+                for ln in lines {
+                    if buf.len() >= max_total {
+                        break
+                    }
+                    if ln.len() >= 64u64 && ln.len() <= 16_384u64 {
+                        buf.push_bytes(ln)
+                        sizes.push(ln.len())
+                    }
+                }
+            }
+        }
+    } else {
+        let raw = std.sys.Fs.read(in_path) catch { e => fail tlog.index.IndexError.Io { err: e } }
+        let lines = tlog.codec.split_jsonl_lines(raw)
+        for ln in lines {
+            if buf.len() >= max_total {
+                break
+            }
+            if ln.len() >= 64u64 && ln.len() <= 16_384u64 {
+                buf.push_bytes(ln)
+                sizes.push(ln.len())
+            }
+        }
+    }
+}
+
+priv fn cmd_train_dict(args: Vec<str>) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let dict_size: u64 = 114_688u64
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--out" {
+            out_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--size" {
+            dict_size = parse_u64_arg(a, need_val(args, i, a)?)?
+            i += 2u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for train-dict: ${a}" }
+        }
+    }
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "train-dict requires --in <jsonl_or_dir>" } }
+    let .Some(op) = out_path else { fail tlog.index.IndexError.InvalidArg { msg: "train-dict requires --out <corpus.zdict>" } }
+    let buf = std.bytes.Bytes.new()
+    let sizes: Vec<u64> = []
+    collect_train_samples(ip, mut buf, mut sizes)?
+    if sizes.is_empty() {
+        fail tlog.index.IndexError.InvalidArg { msg: "no training samples found in ${ip}" }
+    }
+    let dict_bytes = tlog.zstd_ffi.train_dict(buf.view_of(), sizes, dict_size) catch {
+        e => fail tlog.index.IndexError.FfiZstd { err: e },
+    }
+    tlog.wal.ensure_parent_dir(op)?
+    std.sys.Fs.write_atomic(op, dict_bytes) catch { e => fail tlog.index.IndexError.Io { err: e } }
+}
+
+priv fn cmd_inspect(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { tlog.index.IndexError } {
+    let in_path: Option<str> = .None
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" {
+            in_path = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for inspect: ${a}" }
+        }
+    }
+    let .Some(ip) = in_path else { fail tlog.index.IndexError.InvalidArg { msg: "inspect requires --in <archive.tlog>" } }
+    let info = tlog.wal.inspect_archive(ip)?
+    if as_json {
+        let out = tlog.wal.format_inspect_json(info)
+        let buf = std.bytes.Bytes.from_vec(move out)
+        buf.push_byte('\n')
+        std.sys.Stdio.write_out(buf.view_of()) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    } else {
+        let txt = tlog.wal.format_inspect_text(info)
+        std.sys.Stdio.write_out(std.bytes.of_str(txt)) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    }
+}
+
+priv fn dispatch() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let args = std.os.args()
+    if args.len() < 1u64 {
+        print_usage()
+        fail tlog.index.IndexError.InvalidArg { msg: "missing subcommand" }
+    }
+    let sub = args[0]
+    if sub == "encode" {
+        cmd_encode(args)?
+    } else if sub == "decode" {
+        cmd_decode(args)?
+    } else if sub == "append" {
+        cmd_append(args)?
+    } else if sub == "compact" {
+        cmd_compact(args)?
+    } else if sub == "query" {
+        cmd_query(args)?
+    } else if sub == "verify" {
+        cmd_verify(args)?
+    } else if sub == "inspect" {
+        cmd_inspect(args)?
+    } else if sub == "train-dict" {
+        cmd_train_dict(args)?
+    } else if sub == "--help" || sub == "-h" || sub == "help" {
+        print_usage()
+    } else {
+        print_usage()
+        fail tlog.index.IndexError.InvalidArg { msg: "unknown subcommand: ${sub}" }
+    }
+}
+
+pub fn main() fails { tlog.index.IndexError } {
+    provide { std.sys.Host, tlog.zstd_ffi.ZstdNative } {
+        let res: Result<(), tlog.index.IndexError> = try {
+            dispatch()?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("tlog error: ${e.message()}")
+                fail e
+            },
+        }
+    }
+}

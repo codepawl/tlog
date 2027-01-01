@@ -1,0 +1,786 @@
+namespace tlog.codec
+
+@derive(Copy, Eq, Show)
+pub enum PoolMode {
+    Solid,
+    Paged,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    Zstd { err: std.compress.zstd.Error },
+    FfiZstd { err: tlog.zstd_ffi.FfiZstdError },
+    Format { err: tlog.format.FormatError },
+    Record { err: tlog.record.RecordError },
+    DictMismatch,
+    InvalidInput,
+}
+
+pub struct EncodedBlock {
+    pub comp_bytes: Vec<u8>,
+    pub raw_len: u32,
+    pub first_line: u32,
+    pub line_count: u16,
+    pub min_step: u32,
+    pub max_step: u32,
+    pub type_bitmask: u16,
+    pub source_bitmask: u16,
+    pub tool_bloom: u64,
+    pub metas: Vec<tlog.record.RecordMeta>,
+}
+
+pub struct EncodedArchiveData {
+    pub blocks: Vec<EncodedBlock>,
+    pub total_full_lines: u64,
+    pub total_compact_lines: u64,
+    pub pool_raw_len: u64,
+    pub pool_comp_bytes: Vec<u8>,
+    pub pool_is_paged: bool,
+    pub pool_as_prefix_dict: bool,
+    pub used_dict_id: u32,
+    pub has_dict: bool,
+    pub fts_blob: Vec<u8>,
+    pub fts_v2: bool,
+    pub fts_v3_skip: bool,
+    pub has_record_v3: bool,
+    pub full_no_trailing_nl: bool = false,
+    pub compact_no_trailing_nl: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EncodeConfig {
+    pub block_steps: u64 = tlog.format.DEFAULT_BLOCK_STEPS,
+    pub block_raw_cap: u64 = tlog.format.DEFAULT_BLOCK_RAW_CAP,
+    pub zstd_level: i32 = tlog.format.DEFAULT_ZSTD_LEVEL,
+    pub enable_pool: bool = true,
+    pub pool_mode: PoolMode = .Solid,
+    pub use_v3_records: bool = true,
+}
+
+pub struct InputPairLine {
+    pub full_line: Option<Vec<u8>> = .None,
+    pub compact_line: Option<Vec<u8>> = .None,
+}
+
+pub fn load_dict(raw: [u8]) -> std.compress.zstd.Dict fails { CodecError } {
+    if raw.len() >= 4u64 && std.bytes.load_u32_le(raw, 0) == std.compress.zstd.DICT_MAGIC {
+        return std.compress.zstd.Dict.parse(raw) catch { e => fail CodecError.Zstd { err: e } }
+    }
+    std.compress.zstd.Dict.raw_content(raw)
+}
+
+pub fn compress_bytes(raw: [u8], dict: Option<std.compress.zstd.Dict>) -> Vec<u8> {
+    let opts = std.compress.zstd.EncodeOptions {
+        window_log: 20u64,
+        checksum: true,
+        content_size: .Some(raw.len()),
+    }
+    if dict is .Some(d) {
+        return std.compress.zstd.compress_with_dict_options(raw, d, opts)
+    }
+    let scratch = std.compress.zstd.CompressScratch.new()
+    let out: Vec<u8> = []
+    std.compress.zstd.compress_options_with_scratch_into(raw, opts, mut scratch, mut out)
+    out
+}
+
+pub fn decompress_bytes(comp: [u8], expected_raw_len: u64, dict: Option<std.compress.zstd.Dict>) -> Vec<u8> fails { CodecError } {
+    let max_out = expected_raw_len + 64u64
+    if dict is .Some(d) {
+        return std.compress.zstd.decompress_with_dict(comp, d, max_out) catch {
+            e => fail CodecError.Zstd { err: e },
+        }
+    }
+    std.compress.zstd.decompress(comp, max_out) catch {
+        e => fail CodecError.Zstd { err: e },
+    }
+}
+
+pub fn decompress_bytes_any(
+    dctx_h: u64,
+    comp: [u8],
+    expected_raw_len: u64,
+    ddict_h: u64,
+    dict: Option<std.compress.zstd.Dict>,
+) -> Vec<u8> needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    if ddict_h != 0u64 {
+        return tlog.zstd_ffi.decompress_using_ddict_ctx(dctx_h, ddict_h, comp, expected_raw_len) catch {
+            e => fail CodecError.FfiZstd { err: e },
+        }
+    }
+    if dict is .Some(d) {
+        return decompress_bytes(comp, expected_raw_len, .Some(d.clone()))?
+    }
+    if dctx_h != 0u64 {
+        return tlog.zstd_ffi.decompress_ctx(dctx_h, comp, expected_raw_len) catch {
+            e => fail CodecError.FfiZstd { err: e },
+        }
+    }
+    tlog.zstd_ffi.decompress(comp, expected_raw_len) catch {
+        e => fail CodecError.FfiZstd { err: e },
+    }
+}
+
+pub fn pool_prefix_slice(pool_raw: [u8]) -> [u8] from { pool_raw } {
+    let max_b = tlog.format.POOL_PREFIX_DICT_MAX_BYTES
+    if pool_raw.len() <= max_b {
+        return pool_raw
+    }
+    pool_raw[(pool_raw.len() - max_b)..pool_raw.len()]
+}
+
+pub fn split_jsonl_lines(data: [u8]) -> Vec<[u8]> from { data } {
+    let lines: Vec<[u8]> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let nl = std.bytes.find_byte(data, start, data.len(), '\n')
+        lines.push(data[start..nl])
+        if nl >= data.len() {
+            break
+        }
+        start = nl + 1u64
+    }
+    lines
+}
+
+pub struct BlockBuilder {
+    priv buf: std.bytes.Bytes,
+    priv first_line: u32,
+    priv line_count: u16,
+    priv min_step: u32,
+    priv max_step: u32,
+    priv has_step: bool,
+    priv type_bitmask: u16,
+    priv source_bitmask: u16,
+    priv tool_bloom: u64,
+    priv metas: Vec<tlog.record.RecordMeta>,
+    priv max_steps: u64,
+    priv max_raw_cap: u64,
+}
+
+pub fn BlockBuilder.new(first_line: u32, max_steps: u64, max_raw_cap: u64) -> BlockBuilder {
+    let steps = if max_steps == 0u64 {
+        tlog.format.DEFAULT_BLOCK_STEPS
+    } else if max_steps > tlog.format.MAX_BLOCK_STEPS {
+        tlog.format.MAX_BLOCK_STEPS
+    } else {
+        max_steps
+    }
+    let cap = if max_raw_cap == 0u64 { tlog.format.DEFAULT_BLOCK_RAW_CAP } else { max_raw_cap }
+    BlockBuilder {
+        buf: std.bytes.Bytes.with_capacity(65_536u64),
+        first_line: first_line,
+        line_count: 0u16,
+        min_step: 0u32,
+        max_step: 0u32,
+        has_step: false,
+        type_bitmask: 0u16,
+        source_bitmask: 0u16,
+        tool_bloom: 0u64,
+        metas: [],
+        max_steps: steps,
+        max_raw_cap: cap,
+    }
+}
+
+pub fn BlockBuilder.is_empty(b: BlockBuilder) -> bool {
+    b.line_count == 0u16
+}
+
+pub fn BlockBuilder.should_flush_before(b: BlockBuilder, next_record_est: u64) -> bool {
+    if b.line_count == 0u16 {
+        return false
+    }
+    if b.line_count.to_u64() >= b.max_steps {
+        return true
+    }
+    if b.buf.len() + next_record_est > b.max_raw_cap {
+        return true
+    }
+    false
+}
+
+pub fn BlockBuilder.push_encoded_record(mut b: BlockBuilder, rec_bytes: [u8], move meta: tlog.record.RecordMeta) {
+    b.buf.push_bytes(rec_bytes)
+    if meta.has_step_index {
+        if !b.has_step {
+            b.min_step = meta.step_index
+            b.max_step = meta.step_index
+            b.has_step = true
+        } else {
+            if meta.step_index < b.min_step { b.min_step = meta.step_index }
+            if meta.step_index > b.max_step { b.max_step = meta.step_index }
+        }
+    }
+    if meta.rec_type.len() > 0u64 {
+        b.type_bitmask = b.type_bitmask | tlog.format.type_bit_for(meta.rec_type)
+    }
+    if meta.source.len() > 0u64 {
+        b.source_bitmask = b.source_bitmask | tlog.format.source_bit_for(meta.source)
+    }
+    for tn in meta.tool_names {
+        b.tool_bloom = b.tool_bloom | tlog.format.tool_bloom_bits(tn)
+    }
+    b.metas.push(move meta)
+    b.line_count = b.line_count + 1u16
+}
+
+pub struct BlockCompressCtx {
+    pub zstd_level: i32 = 9,
+    pub cctx_h: u64 = 0,
+    pub cdict_h: u64 = 0,
+    pub dict_len_hint: i32 = 0,
+    pub use_ref_prefix: bool = false,
+    pub prefix_bytes: [u8] = b"",
+    pub fallback_dict: Option<std.compress.zstd.Dict> = .None,
+}
+
+pub fn BlockBuilder.finish_with_mode(
+    move b: BlockBuilder,
+    bcc: BlockCompressCtx,
+) -> EncodedBlock needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    let raw_len = b.buf.len().to_u32()
+    let comp = if bcc.zstd_level <= 0i32 {
+        compress_bytes(b.buf.view_of(), bcc.fallback_dict)
+    } else if bcc.use_ref_prefix && !bcc.prefix_bytes.is_empty() {
+        let nbw: i32 = if bcc.zstd_level >= 9i32 && raw_len.to_u64() >= 524_288u64 { 4i32 } else { 1i32 }
+        let use_ldm = if raw_len.to_u64() >= 1_048_576u64 { tlog.zstd_ffi.LdmMode.On } else { tlog.zstd_ffi.LdmMode.Off }
+        tlog.zstd_ffi.compress_ref_prefix_ctx(
+            bcc.cctx_h,
+            bcc.prefix_bytes,
+            b.buf.view_of(),
+            bcc.zstd_level,
+            use_ldm,
+            0i32,
+            nbw,
+        ) catch {
+            e => fail CodecError.FfiZstd { err: e },
+        }
+    } else if bcc.cdict_h != 0u64 {
+        tlog.zstd_ffi.compress_using_cdict_ctx(
+            bcc.cctx_h,
+            bcc.cdict_h,
+            b.buf.view_of(),
+            bcc.zstd_level,
+            bcc.dict_len_hint,
+        ) catch {
+            e => fail CodecError.FfiZstd { err: e },
+        }
+    } else {
+        tlog.zstd_ffi.compress(b.buf.view_of(), bcc.zstd_level, tlog.zstd_ffi.LdmMode.Off, 0i32) catch {
+            e => fail CodecError.FfiZstd { err: e },
+        }
+    }
+    EncodedBlock {
+        comp_bytes: comp,
+        raw_len: raw_len,
+        first_line: b.first_line,
+        line_count: b.line_count,
+        min_step: b.min_step,
+        max_step: b.max_step,
+        type_bitmask: b.type_bitmask,
+        source_bitmask: b.source_bitmask,
+        tool_bloom: b.tool_bloom,
+        metas: b.metas,
+    }
+}
+
+priv fn finalize_and_index_block(
+    move builder: BlockBuilder,
+    bcc: BlockCompressCtx,
+    block_id: u32,
+    mut postings: std.Map<str, Vec<u32>>,
+) -> EncodedBlock needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    let blk = builder.finish_with_mode(bcc)?
+    tlog.index.index_block_tokens(blk.metas, block_id, mut postings)
+    blk.metas = []
+    blk
+}
+
+priv const SMALL_INPUT_POOL_THRESHOLD: u64 = 1_048_576
+
+priv fn encode_core_v2(
+    full_lines: Vec<[u8]>,
+    compact_lines: Vec<[u8]>,
+    has_compact_pair: bool,
+    cfg: EncodeConfig,
+    dict_raw: Option<[u8]>,
+) -> EncodedArchiveData needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    let total_full = full_lines.len()
+    let total_compact = if has_compact_pair { compact_lines.len() } else { 0u64 }
+    let max_lines = if total_full > total_compact { total_full } else { total_compact }
+    let total_input_bytes: u64 = 0u64
+    for fl in full_lines {
+        total_input_bytes += fl.len()
+    }
+
+    let fallback_dict: Option<std.compress.zstd.Dict> = if dict_raw is .Some(dr) {
+        .Some(load_dict(dr)?)
+    } else {
+        .None
+    }
+
+    let use_pool = cfg.enable_pool && total_full >= 2u64
+    let use_v3 = cfg.use_v3_records && cfg.zstd_level > 0i32
+
+    // Pass 1 (ONLY JSON parse of full_lines!): parse + verify + pre-scan ToolArg spans once.
+    let parsed_recs: Vec<Option<tlog.record.ParsedFullRecord>> = []
+    let pool = tlog.pool.LinePool {}
+    if use_pool {
+        parsed_recs = Vec.with_capacity(total_full)
+        let pb = tlog.pool.LinePoolBuilder.new()
+        for i in 0u64..total_full {
+            let pr = tlog.record.parse_full_record_once(full_lines[i], i, true)
+            tlog.record.count_pool_lines_from_parsed(pr, mut pb)
+            parsed_recs.push(.Some(pr))
+        }
+        for i in 0u64..total_full {
+            if parsed_recs[i] is .Some(pr) {
+                tlog.record.assign_pool_lines_from_parsed(pr, mut pb)
+            }
+        }
+        pool = pb.finish()
+    }
+
+    let pool_raw_len = pool.raw_bytes.len()
+    let has_pool = pool_raw_len > 0u64
+        && (total_input_bytes >= SMALL_INPUT_POOL_THRESHOLD
+            || pool.saved_bytes * 4u64 >= total_input_bytes)
+    if !has_pool {
+        pool_raw_len = 0u64
+    }
+    let pool_as_prefix_dict = has_pool && cfg.zstd_level > 0i32 && pool_raw_len >= tlog.format.POOL_PREFIX_DICT_MIN_BYTES
+    let pool_is_paged = has_pool && cfg.zstd_level > 0i32 && (cfg.pool_mode is .Paged)
+
+    // D2 fix: NEVER compress LinePool with raw-JSONL-trained corpus.zdict!
+    // When pool_as_prefix_dict is true, blocks use the pool itself so corpus.zdict is unneeded.
+    let use_external_dict = !pool_as_prefix_dict && dict_raw.is_some()
+    let used_dict_id: u32 = if use_external_dict {
+        if fallback_dict is .Some(d) { d.id() } else { 0u32 }
+    } else {
+        0u32
+    }
+
+    let paged_prefix_bytes: Vec<u8> = []
+    let pool_comp_bytes: Vec<u8> = if has_pool {
+        if pool_is_paged {
+            let (body, pfx) = tlog.pool.encode_paged_pool(
+                pool.raw_bytes,
+                pool.line_offsets,
+                pool.line_lens,
+                tlog.format.DEFAULT_POOL_PAGE_BYTES,
+                cfg.zstd_level,
+                pool_as_prefix_dict,
+            ) catch {
+                e => fail CodecError.FfiZstd { err: e },
+            }
+            paged_prefix_bytes = pfx
+            body
+        } else if cfg.zstd_level > 0i32 {
+            let ldm = if pool_raw_len >= 1_048_576u64 { tlog.zstd_ffi.LdmMode.On } else { tlog.zstd_ffi.LdmMode.Off }
+            let wlog: i32 = if pool_raw_len >= 1_048_576u64 { 24i32 } else { 0i32 }
+            tlog.zstd_ffi.compress(pool.raw_bytes, cfg.zstd_level, ldm, wlog) catch {
+                e => fail CodecError.FfiZstd { err: e },
+            }
+        } else {
+            compress_bytes(pool.raw_bytes, .None)
+        }
+    } else {
+        []
+    }
+
+    let cctx_h: u64 = if cfg.zstd_level > 0i32 { tlog.zstd_ffi.cctx_create() } else { 0u64 }
+    let cdict_h: u64 = 0u64
+    let dict_len_hint: i32 = 0i32
+    let use_ref_prefix = false
+    let prefix_slice: [u8] = b""
+
+    if cfg.zstd_level > 0i32 {
+        if pool_as_prefix_dict {
+            if pool_is_paged {
+                dict_len_hint = paged_prefix_bytes.len().to_i32()
+                cdict_h = tlog.zstd_ffi.cdict_create(paged_prefix_bytes, tlog.zstd_ffi.DictContentKind.RawContent, cfg.zstd_level) catch {
+                    e => {
+                        tlog.zstd_ffi.cctx_free(cctx_h)
+                        fail CodecError.FfiZstd { err: e }
+                    },
+                }
+            } else {
+                // Solid mode: precompute ZSTD_CDict once instead of re-hashing LinePool per block.
+                let pfx = pool_prefix_slice(pool.raw_bytes)
+                dict_len_hint = pfx.len().to_i32()
+                cdict_h = tlog.zstd_ffi.cdict_create(pfx, tlog.zstd_ffi.DictContentKind.RawContent, cfg.zstd_level) catch {
+                    e => {
+                        tlog.zstd_ffi.cctx_free(cctx_h)
+                        fail CodecError.FfiZstd { err: e }
+                    },
+                }
+            }
+        } else if dict_raw is .Some(dr) {
+            dict_len_hint = dr.len().to_i32()
+            cdict_h = tlog.zstd_ffi.cdict_create(dr, tlog.zstd_ffi.DictContentKind.Auto, cfg.zstd_level) catch {
+                e => {
+                    tlog.zstd_ffi.cctx_free(cctx_h)
+                    fail CodecError.FfiZstd { err: e }
+                },
+            }
+        }
+    }
+
+    let bcc = BlockCompressCtx {
+        zstd_level: cfg.zstd_level,
+        cctx_h: cctx_h,
+        cdict_h: cdict_h,
+        dict_len_hint: dict_len_hint,
+        use_ref_prefix: use_ref_prefix,
+        prefix_bytes: prefix_slice,
+        fallback_dict: fallback_dict,
+    }
+
+    let pool_map_opt: Option<std.Map<str, u64>> = if has_pool { .Some(pool.id_map) } else { .None }
+    let blocks: Vec<EncodedBlock> = []
+    let postings: std.Map<str, Vec<u32>> = std.Map.new()
+    let builder = BlockBuilder.new(0u32, cfg.block_steps, cfg.block_raw_cap)
+    let rec_scratch = std.bytes.Bytes.with_capacity(4096u64)
+
+    let enc_res: Result<(), CodecError> = try {
+        for i in 0..max_lines {
+            let f_opt: Option<[u8]> = if i < total_full { .Some(full_lines[i]) } else { .None }
+            let c_opt: Option<[u8]> = if has_compact_pair && i < total_compact { .Some(compact_lines[i]) } else { .None }
+            rec_scratch.clear()
+            let meta = if use_pool && i < parsed_recs.len() {
+                tlog.record.encode_record_pair_opts(
+                    f_opt,
+                    c_opt,
+                    parsed_recs[i],
+                    pool_map_opt,
+                    use_v3,
+                    mut rec_scratch,
+                ) catch {
+                    e => fail CodecError.Record { err: e },
+                }
+            } else {
+                tlog.record.encode_record_pair_opts(
+                    f_opt,
+                    c_opt,
+                    .None,
+                    pool_map_opt,
+                    use_v3,
+                    mut rec_scratch,
+                ) catch {
+                    e => fail CodecError.Record { err: e },
+                }
+            }
+            if builder.should_flush_before(rec_scratch.len()) {
+                let bid = blocks.len().to_u32()
+                blocks.push(finalize_and_index_block(move builder, bcc, bid, mut postings)?)
+                builder = BlockBuilder.new(i.to_u32(), cfg.block_steps, cfg.block_raw_cap)
+            }
+            builder.push_encoded_record(rec_scratch.view_of(), move meta)
+        }
+        if !builder.is_empty() {
+            let bid = blocks.len().to_u32()
+            blocks.push(finalize_and_index_block(move builder, bcc, bid, mut postings)?)
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    tlog.zstd_ffi.cdict_free(cdict_h)
+    tlog.zstd_ffi.cctx_free(cctx_h)
+    tlog.zstd_ffi.keep_bytes(pool.raw_bytes)
+    tlog.zstd_ffi.keep_bytes(paged_prefix_bytes)
+    match enc_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+
+    let fts_v2 = cfg.zstd_level > 0i32
+    let fts_v3_skip = cfg.zstd_level > 0i32
+    let fts_blob = tlog.index.build_fts_blob_level(postings, cfg.zstd_level, fts_v3_skip) catch {
+        e => match e {
+            .FfiZstd { err } => fail CodecError.FfiZstd { err: err },
+            .Codec { err } => fail err,
+            _ => fail CodecError.InvalidInput,
+        },
+    }
+
+    EncodedArchiveData {
+        blocks: blocks,
+        total_full_lines: total_full,
+        total_compact_lines: total_compact,
+        pool_raw_len: pool_raw_len,
+        pool_comp_bytes: pool_comp_bytes,
+        pool_is_paged: pool_is_paged,
+        pool_as_prefix_dict: pool_as_prefix_dict,
+        used_dict_id: used_dict_id,
+        has_dict: use_external_dict,
+        fts_blob: fts_blob,
+        fts_v2: fts_v2,
+        fts_v3_skip: fts_v3_skip,
+        has_record_v3: use_v3,
+    }
+}
+
+pub fn encode_jsonl_archive_v2(
+    full_data: [u8],
+    compact_data: Option<[u8]>,
+    cfg: EncodeConfig,
+    dict_raw: Option<[u8]>,
+) -> EncodedArchiveData needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    let full_lines = split_jsonl_lines(full_data)
+    let compact_lines: Vec<[u8]> = if compact_data is .Some(cd) { split_jsonl_lines(cd) } else { [] }
+    let res = encode_core_v2(full_lines, compact_lines, compact_data.is_some(), cfg, dict_raw)?
+    let f_no_nl = !full_data.is_empty() && full_data[full_data.len() - 1u64] != '\n'
+    let c_no_nl = if compact_data is .Some(cd) { !cd.is_empty() && cd[cd.len() - 1u64] != '\n' } else { false }
+    res.full_no_trailing_nl = f_no_nl
+    res.compact_no_trailing_nl = c_no_nl
+    res
+}
+
+// Sparse-safe encoder for WAL compaction (preserves exact per-line full/compact pairing!).
+pub fn encode_pairs_archive_v2(
+    pairs: Vec<InputPairLine>,
+    has_compact_pair: bool,
+    cfg: EncodeConfig,
+    dict_raw: Option<[u8]>,
+) -> EncodedArchiveData needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    let n = pairs.len()
+    let total_full: u64 = 0u64
+    let total_compact: u64 = 0u64
+    let total_input_bytes: u64 = 0u64
+    for p in pairs {
+        if p.full_line is .Some(fl) {
+            total_full += 1u64
+            total_input_bytes += fl.len()
+        }
+        if p.compact_line.is_some() { total_compact += 1u64 }
+    }
+
+    let fallback_dict: Option<std.compress.zstd.Dict> = if dict_raw is .Some(dr) {
+        .Some(load_dict(dr)?)
+    } else {
+        .None
+    }
+
+    let use_pool = cfg.enable_pool && total_full >= 2u64
+    let use_v3 = cfg.use_v3_records && cfg.zstd_level > 0i32
+    let parsed_recs: Vec<Option<tlog.record.ParsedFullRecord>> = []
+    let pool = tlog.pool.LinePool {}
+    if use_pool {
+        parsed_recs = Vec.with_capacity(n)
+        let pb = tlog.pool.LinePoolBuilder.new()
+        for i in 0u64..n {
+            if pairs[i].full_line is .Some(fl) {
+                let pr = tlog.record.parse_full_record_once(fl, i, true)
+                tlog.record.count_pool_lines_from_parsed(pr, mut pb)
+                parsed_recs.push(.Some(pr))
+            } else {
+                parsed_recs.push(.None)
+            }
+        }
+        for i in 0u64..n {
+            if parsed_recs[i] is .Some(pr) {
+                tlog.record.assign_pool_lines_from_parsed(pr, mut pb)
+            }
+        }
+        pool = pb.finish()
+    }
+
+    let pool_raw_len = pool.raw_bytes.len()
+    let has_pool = pool_raw_len > 0u64
+        && (total_input_bytes >= SMALL_INPUT_POOL_THRESHOLD
+            || pool.saved_bytes * 4u64 >= total_input_bytes)
+    if !has_pool {
+        pool_raw_len = 0u64
+    }
+    let pool_as_prefix_dict = has_pool && cfg.zstd_level > 0i32 && pool_raw_len >= tlog.format.POOL_PREFIX_DICT_MIN_BYTES
+    let pool_is_paged = has_pool && cfg.zstd_level > 0i32 && (cfg.pool_mode is .Paged)
+
+    let use_external_dict = !pool_as_prefix_dict && dict_raw.is_some()
+    let used_dict_id: u32 = if use_external_dict {
+        if fallback_dict is .Some(d) { d.id() } else { 0u32 }
+    } else {
+        0u32
+    }
+
+    let paged_prefix_bytes: Vec<u8> = []
+    let pool_comp_bytes: Vec<u8> = if has_pool {
+        if pool_is_paged {
+            let (body, pfx) = tlog.pool.encode_paged_pool(
+                pool.raw_bytes,
+                pool.line_offsets,
+                pool.line_lens,
+                tlog.format.DEFAULT_POOL_PAGE_BYTES,
+                cfg.zstd_level,
+                pool_as_prefix_dict,
+            ) catch {
+                e => fail CodecError.FfiZstd { err: e },
+            }
+            paged_prefix_bytes = pfx
+            body
+        } else if cfg.zstd_level > 0i32 {
+            let ldm = if pool_raw_len >= 1_048_576u64 { tlog.zstd_ffi.LdmMode.On } else { tlog.zstd_ffi.LdmMode.Off }
+            let wlog: i32 = if pool_raw_len >= 1_048_576u64 { 24i32 } else { 0i32 }
+            tlog.zstd_ffi.compress(pool.raw_bytes, cfg.zstd_level, ldm, wlog) catch {
+                e => fail CodecError.FfiZstd { err: e },
+            }
+        } else {
+            compress_bytes(pool.raw_bytes, .None)
+        }
+    } else {
+        []
+    }
+
+    let cctx_h: u64 = if cfg.zstd_level > 0i32 { tlog.zstd_ffi.cctx_create() } else { 0u64 }
+    let cdict_h: u64 = 0u64
+    let dict_len_hint: i32 = 0i32
+    let use_ref_prefix = false
+    let prefix_slice: [u8] = b""
+
+    if cfg.zstd_level > 0i32 {
+        if pool_as_prefix_dict {
+            if pool_is_paged {
+                dict_len_hint = paged_prefix_bytes.len().to_i32()
+                cdict_h = tlog.zstd_ffi.cdict_create(paged_prefix_bytes, tlog.zstd_ffi.DictContentKind.RawContent, cfg.zstd_level) catch {
+                    e => {
+                        tlog.zstd_ffi.cctx_free(cctx_h)
+                        fail CodecError.FfiZstd { err: e }
+                    },
+                }
+            } else {
+                let pfx = pool_prefix_slice(pool.raw_bytes)
+                dict_len_hint = pfx.len().to_i32()
+                cdict_h = tlog.zstd_ffi.cdict_create(pfx, tlog.zstd_ffi.DictContentKind.RawContent, cfg.zstd_level) catch {
+                    e => {
+                        tlog.zstd_ffi.cctx_free(cctx_h)
+                        fail CodecError.FfiZstd { err: e }
+                    },
+                }
+            }
+        } else if dict_raw is .Some(dr) {
+            dict_len_hint = dr.len().to_i32()
+            cdict_h = tlog.zstd_ffi.cdict_create(dr, tlog.zstd_ffi.DictContentKind.Auto, cfg.zstd_level) catch {
+                e => {
+                    tlog.zstd_ffi.cctx_free(cctx_h)
+                    fail CodecError.FfiZstd { err: e }
+                },
+            }
+        }
+    }
+
+    let bcc = BlockCompressCtx {
+        zstd_level: cfg.zstd_level,
+        cctx_h: cctx_h,
+        cdict_h: cdict_h,
+        dict_len_hint: dict_len_hint,
+        use_ref_prefix: use_ref_prefix,
+        prefix_bytes: prefix_slice,
+        fallback_dict: fallback_dict,
+    }
+
+    let pool_map_opt: Option<std.Map<str, u64>> = if has_pool { .Some(pool.id_map) } else { .None }
+    let blocks: Vec<EncodedBlock> = []
+    let postings: std.Map<str, Vec<u32>> = std.Map.new()
+    let builder = BlockBuilder.new(0u32, cfg.block_steps, cfg.block_raw_cap)
+    let rec_scratch = std.bytes.Bytes.with_capacity(4096u64)
+
+    let enc_res: Result<(), CodecError> = try {
+        for i in 0u64..n {
+            let f_opt: Option<[u8]> = if pairs[i].full_line is .Some(fl) { .Some(fl.view_of()) } else { .None }
+            let c_opt: Option<[u8]> = if pairs[i].compact_line is .Some(cl) { .Some(cl.view_of()) } else { .None }
+            rec_scratch.clear()
+            let meta = if use_pool && i < parsed_recs.len() {
+                tlog.record.encode_record_pair_opts(
+                    f_opt,
+                    c_opt,
+                    parsed_recs[i],
+                    pool_map_opt,
+                    use_v3,
+                    mut rec_scratch,
+                ) catch {
+                    e => fail CodecError.Record { err: e },
+                }
+            } else {
+                tlog.record.encode_record_pair_opts(
+                    f_opt,
+                    c_opt,
+                    .None,
+                    pool_map_opt,
+                    use_v3,
+                    mut rec_scratch,
+                ) catch {
+                    e => fail CodecError.Record { err: e },
+                }
+            }
+            if builder.should_flush_before(rec_scratch.len()) {
+                let bid = blocks.len().to_u32()
+                blocks.push(finalize_and_index_block(move builder, bcc, bid, mut postings)?)
+                builder = BlockBuilder.new(i.to_u32(), cfg.block_steps, cfg.block_raw_cap)
+            }
+            builder.push_encoded_record(rec_scratch.view_of(), move meta)
+        }
+        if !builder.is_empty() {
+            let bid = blocks.len().to_u32()
+            blocks.push(finalize_and_index_block(move builder, bcc, bid, mut postings)?)
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    tlog.zstd_ffi.cdict_free(cdict_h)
+    tlog.zstd_ffi.cctx_free(cctx_h)
+    tlog.zstd_ffi.keep_bytes(pool.raw_bytes)
+    tlog.zstd_ffi.keep_bytes(paged_prefix_bytes)
+    match enc_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+
+    let fts_v2 = cfg.zstd_level > 0i32
+    let fts_v3_skip = cfg.zstd_level > 0i32
+    let fts_blob = tlog.index.build_fts_blob_level(postings, cfg.zstd_level, fts_v3_skip) catch {
+        e => match e {
+            .FfiZstd { err } => fail CodecError.FfiZstd { err: err },
+            .Codec { err } => fail err,
+            _ => fail CodecError.InvalidInput,
+        },
+    }
+
+    EncodedArchiveData {
+        blocks: blocks,
+        total_full_lines: total_full,
+        total_compact_lines: total_compact,
+        pool_raw_len: pool_raw_len,
+        pool_comp_bytes: pool_comp_bytes,
+        pool_is_paged: pool_is_paged,
+        pool_as_prefix_dict: pool_as_prefix_dict,
+        used_dict_id: used_dict_id,
+        has_dict: use_external_dict,
+        fts_blob: fts_blob,
+        fts_v2: fts_v2,
+        fts_v3_skip: fts_v3_skip,
+        has_record_v3: use_v3,
+    }
+}
+
+pub fn decode_block_records_v2(
+    dctx_h: u64,
+    comp: [u8],
+    raw_len: u64,
+    ddict_h: u64,
+    fallback_dict: Option<std.compress.zstd.Dict>,
+    pool: view tlog.pool.PagedPoolCache,
+    sel: tlog.record.DecodeSelect,
+) -> Vec<tlog.record.DecodedPair> needs { tlog.zstd_ffi.ZstdNative } fails { CodecError } {
+    let raw = decompress_bytes_any(dctx_h, comp, raw_len, ddict_h, fallback_dict)?
+    let r = std.bytes.Reader.new(raw)
+    let pairs: Vec<tlog.record.DecodedPair> = []
+    while r.remaining() > 0u64 {
+        let p = tlog.record.decode_record_pair_with_pool(mut r, sel, pool) catch {
+            e => fail CodecError.Record { err: e },
+        }
+        pairs.push(p)
+    }
+    pairs
+}

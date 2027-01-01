@@ -1,0 +1,1479 @@
+namespace tlog.index
+
+@derive(Copy, Eq, Show)
+pub enum ViewKind {
+    Full,
+    Compact,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RangeU32 {
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct QuerySpec {
+    pub conv_id: Option<str> = .None,
+    pub steps: Option<RangeU32> = .None,
+    pub lines: Option<RangeU32> = .None,
+    pub role: Option<str> = .None,
+    pub rec_type: Option<str> = .None,
+    pub tool: Option<str> = .None,
+    pub keyword: Option<str> = .None,
+    pub view: ViewKind = .Full,
+    pub limit: Option<u64> = .None,
+    pub offset: u64 = 0u64,
+}
+
+pub struct QueryMatch {
+    pub conv_id: str,
+    pub line_index: u64,
+    pub step_index: u32,
+    pub source: str,
+    pub rec_type: str,
+    pub record_json: str,
+}
+
+@derive(Copy, Show)
+pub struct QueryTelemetry {
+    pub archives_scanned: u64 = 0,
+    pub blocks_total: u64 = 0,
+    pub blocks_decompressed: u64 = 0,
+    pub bytes_decompressed: u64 = 0,
+    pub wal_frames_scanned: u64 = 0,
+    pub elapsed_ms: f64 = 0.0,
+}
+
+pub struct QueryResult {
+    pub matches: Vec<QueryMatch>,
+    pub telemetry: QueryTelemetry,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriteArchiveFlags {
+    pub has_compact_pair: bool = false,
+    pub has_dict: bool = false,
+    pub pool_is_paged: bool = false,
+    pub pool_as_prefix_dict: bool = false,
+    pub fts_is_v2: bool = false,
+    pub fts_v3_skip: bool = false,
+    pub has_record_v3: bool = false,
+    pub full_no_trailing_nl: bool = false,
+    pub compact_no_trailing_nl: bool = false,
+}
+
+pub enum IndexError {
+    Format { err: tlog.format.FormatError },
+    Codec { err: tlog.codec.CodecError },
+    Record { err: tlog.record.RecordError },
+    FfiZstd { err: tlog.zstd_ffi.FfiZstdError },
+    Io { err: std.sys.IoError },
+    InvalidArg { msg: str },
+    DictMissing { path: str },
+    DictMismatch,
+    NoCompactView { path: str },
+    Corrupt { msg: str },
+}
+
+pub fn IndexError.message(e: IndexError) -> str {
+    match e {
+        .Format { err } => "format error: ${std.text.show(err)}",
+        .Codec { err } => "codec error: ${std.text.show(err)}",
+        .Record { err } => "record error: ${std.text.show(err)}",
+        .FfiZstd { err } => "zstd ffi error: ${std.text.show(err)}",
+        .Io { err } => "io error (${err.path}): ${err.kind.message()}",
+        .InvalidArg { msg } => msg.clone(),
+        .DictMissing { path } => "missing zstd dictionary: ${path}",
+        .DictMismatch => "zstd dictionary id does not match archive header",
+        .NoCompactView { path } => "archive has no compact view: ${path}",
+        .Corrupt { msg } => "corrupt archive: ${msg}",
+    }
+}
+
+priv const MIN_INDEX_TOKEN_LEN: u64 = 2
+priv const MAX_INDEX_TOKEN_LEN: u64 = 64
+priv const MIN_BLOB_SKIP_LEN: u64 = 96
+
+priv fn is_b64_blob_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 43u8
+        || b == 47u8
+        || b == 61u8
+        || b == 45u8
+        || b == 95u8
+}
+
+pub fn is_high_entropy_blob_str(s: str) -> bool {
+    let off: u64 = 0u64
+    if s.starts_with("data:") {
+        let lim = if s.len() < 72u64 { s.len() } else { 72u64 }
+        let tag = ";base64,"
+        let tlen = tag.len()
+        if lim >= tlen {
+            for p in 5u64..(lim - tlen + 1u64) {
+                let matched = for k in 0u64..tlen {
+                    if s.byte(p + k) != tag.byte(k) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    off = p + tlen
+                    break
+                }
+            }
+        }
+    }
+    if s.len() < off + MIN_BLOB_SKIP_LEN {
+        return false
+    }
+    let upper: u64 = 0u64
+    let lower: u64 = 0u64
+    let digit: u64 = 0u64
+    for i in off..s.len() {
+        let b = s.byte(i)
+        if !is_b64_blob_byte(b) {
+            return false
+        }
+        if b >= 65u8 && b <= 90u8 { upper += 1u64 }
+        else if b >= 97u8 && b <= 122u8 { lower += 1u64 }
+        else if b >= 48u8 && b <= 57u8 { digit += 1u64 }
+    }
+    upper >= 12u64 && lower >= 12u64 && digit >= 6u64
+}
+
+priv fn is_ascii_tok_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+priv fn utf8_to_lower(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return std.text.ascii_lower_str(s)
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in std.text.chars(s) {
+        let lo = std.text.lower_char(c)
+        let code: u32 = lo
+        let _ = out.push_scalar(code)
+    }
+    out.into_str_lossy()
+}
+
+pub fn contains_case_insensitive_utf8(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    if std.text.is_ascii(needle) {
+        let low_needle = std.text.ascii_lower_str(needle)
+        let nlen = low_needle.len()
+        let hlen = haystack.len()
+        let first = low_needle.byte(0u64)
+        let i: u64 = 0u64
+        while i + nlen <= hlen {
+            if ascii_lower_byte(haystack.byte(i)) == first {
+                let j: u64 = 1u64
+                let ok = true
+                while j < nlen {
+                    if ascii_lower_byte(haystack.byte(i + j)) != low_needle.byte(j) {
+                        ok = false
+                        break
+                    }
+                    j += 1u64
+                }
+                if ok {
+                    return true
+                }
+            }
+            i += 1u64
+        }
+        return false
+    }
+    let h_low = utf8_to_lower(haystack)
+    let n_low = utf8_to_lower(needle)
+    h_low.contains(n_low)
+}
+
+// Single shared tokenizer loop used by both FTS indexing and query parsing.
+priv fn collect_tokens_into(s: str, mut out: Vec<str>) {
+    let tok = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let no_blob_until: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 && i >= no_blob_until && tok.is_empty() && i + MIN_BLOB_SKIP_LEN <= n && is_b64_blob_byte(b) {
+            let j = i
+            let upper: u64 = 0u64
+            let lower: u64 = 0u64
+            let digit: u64 = 0u64
+            while j < n && is_b64_blob_byte(s.byte(j)) {
+                let c = s.byte(j)
+                if c >= 65u8 && c <= 90u8 { upper += 1u64 }
+                else if c >= 97u8 && c <= 122u8 { lower += 1u64 }
+                else if c >= 48u8 && c <= 57u8 { digit += 1u64 }
+                j += 1u64
+            }
+            if j - i >= MIN_BLOB_SKIP_LEN && upper >= 12u64 && lower >= 12u64 && digit >= 6u64 {
+                i = j
+                continue
+            }
+            no_blob_until = j
+        }
+        if b < 128u8 {
+            if is_ascii_tok_byte(b) {
+                tok.push_byte(ascii_lower_byte(b))
+            } else if !tok.is_empty() {
+                if tok.len() >= MIN_INDEX_TOKEN_LEN && tok.len() <= MAX_INDEX_TOKEN_LEN {
+                    let tres: Result<str, std.Malformed> = try { Result.Ok(tok.to_str()?) } catch { e => Result.Err(e) }
+                    if tres is .Ok(ts) {
+                        out.push(ts)
+                    }
+                }
+                tok.clear()
+            }
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            if std.text.is_alphanumeric(dec.c) {
+                let lo = std.text.lower_char(dec.c)
+                let code: u32 = lo
+                let _ = tok.push_scalar(code)
+            } else if !tok.is_empty() {
+                if tok.len() >= MIN_INDEX_TOKEN_LEN && tok.len() <= MAX_INDEX_TOKEN_LEN {
+                    let tres: Result<str, std.Malformed> = try { Result.Ok(tok.to_str()?) } catch { e => Result.Err(e) }
+                    if tres is .Ok(ts) {
+                        out.push(ts)
+                    }
+                }
+                tok.clear()
+            }
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            i += step
+        }
+    }
+    if tok.len() >= MIN_INDEX_TOKEN_LEN && tok.len() <= MAX_INDEX_TOKEN_LEN {
+        let tres: Result<str, std.Malformed> = try { Result.Ok(tok.into_str()?) } catch { e => Result.Err(e) }
+        if tres is .Ok(ts) {
+            out.push(ts)
+        }
+    }
+}
+
+pub fn extract_index_tokens(s: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    collect_tokens_into(s, mut tokens)
+    tokens
+}
+
+pub fn index_block_tokens(metas: Vec<tlog.record.RecordMeta>, block_id: u32, mut postings: std.Map<str, Vec<u32>>) {
+    let toks: Vec<str> = []
+    for m in metas {
+        if !m.search_text.is_empty() {
+            toks.clear()
+            collect_tokens_into(m.search_text, mut toks)
+            for tv in toks {
+                let idx = postings.ensure_str(tv, [])
+                postings.with_value_mut(idx, |mut list| {
+                    if list.is_empty() || list[list.len() - 1u64] != block_id {
+                        list.push(block_id)
+                    }
+                })
+            }
+        }
+    }
+}
+
+priv fn pick_bloom_bytes(token_count: u64) -> u64 {
+    let want_bits = token_count * 10u64
+    let b = tlog.format.FTS_BLOOM_MIN_BYTES
+    while b < tlog.format.FTS_BLOOM_MAX_BYTES && (b * 8u64) < want_bits {
+        b = b << 1u64
+    }
+    b
+}
+
+pub fn valid_bloom_bytes(b: u64) -> bool {
+    b >= tlog.format.FTS_BLOOM_MIN_BYTES && b <= tlog.format.FTS_BLOOM_MAX_BYTES && (b & (b - 1u64)) == 0u64
+}
+
+@overflow(wrap)
+priv fn bloom_hash_pair(tok: str) -> (u64, u64) {
+    let h1 = std.hash.fnv1a(tok)
+    let h2 = ((h1 >> 32u64) ^ (h1 * 0x9E37_79B9_7F4A_7C15u64)) | 1u64
+    (h1, h2)
+}
+
+@overflow(wrap)
+priv fn bloom_set_token(mut bloom: Vec<u8>, tok: str) {
+    let m_bits = bloom.len() * 8u64
+    if m_bits == 0u64 {
+        return
+    }
+    let mask = m_bits - 1u64
+    let (h1, h2) = bloom_hash_pair(tok)
+    for step in 0u64..5u64 {
+        let bit = (h1 + step * h2) & mask
+        let byte_idx = bit >> 3u64
+        bloom[byte_idx] = bloom[byte_idx] | (1u8 << (bit & 7u64).to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn bloom_may_contain_token(bloom: [u8], tok: str) -> bool {
+    if !valid_bloom_bytes(bloom.len()) {
+        return true
+    }
+    let mask = (bloom.len() * 8u64) - 1u64
+    let (h1, h2) = bloom_hash_pair(tok)
+    for step in 0u64..5u64 {
+        let bit = (h1 + step * h2) & mask
+        if (bloom[bit >> 3u64] & (1u8 << (bit & 7u64).to_u8())) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn common_prefix_len(a: [u8], b: [u8]) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < lim && a[i] == b[i] {
+        i += 1u64
+    }
+    i
+}
+
+pub fn build_fts_blob_level(
+    postings: std.Map<str, Vec<u32>>,
+    zstd_level: i32,
+    use_v3_skip: bool,
+) -> Vec<u8> needs { tlog.zstd_ffi.ZstdNative } fails { IndexError } {
+    if postings.is_empty() {
+        return []
+    }
+    let keys = postings.keys()
+    keys.sort()
+    let bloom_bytes: u64 = if use_v3_skip { pick_bloom_bytes(keys.len()) } else { 0u64 }
+    let bloom: Vec<u8> = if use_v3_skip {
+        Vec.zeroed_u8(bloom_bytes)
+    } else {
+        []
+    }
+    let raw = std.bytes.Bytes.with_capacity(keys.len() * 14u64)
+    tlog.record.push_varint(mut raw, keys.len())
+    let prev_key: Vec<u8> = []
+    let use_fc = zstd_level > 0i32
+    for k in keys {
+        if use_v3_skip {
+            bloom_set_token(mut bloom, k)
+        }
+        if use_fc {
+            let kb = std.bytes.of_str(k)
+            let cp = common_prefix_len(prev_key, kb)
+            tlog.record.push_varint(mut raw, cp)
+            tlog.record.push_bytes_len(mut raw, kb[cp..kb.len()])
+            prev_key = kb
+        } else {
+            tlog.record.push_str_len(mut raw, k)
+        }
+        let .Some(list) = postings.get_view_str(k) else { continue }
+        tlog.record.push_varint(mut raw, list.len())
+        let prev: u32 = 0u32
+        for bid in list {
+            tlog.record.push_varint(mut raw, (bid - prev).to_u64())
+            prev = bid
+        }
+    }
+    let raw_bytes = raw.view_of()
+    let comp = if zstd_level > 0i32 {
+        tlog.zstd_ffi.compress(raw_bytes, zstd_level, tlog.zstd_ffi.LdmMode.Off, 0i32) catch {
+            e => fail IndexError.FfiZstd { err: e },
+        }
+    } else {
+        tlog.codec.compress_bytes(raw_bytes, .None)
+    }
+    let hdr_extra: u64 = if use_v3_skip { tlog.format.FTS_BLOOM_HEADER_SIZE + bloom_bytes } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(hdr_extra + 8u64 + comp.len())
+    if use_v3_skip {
+        out.push_u32_le(bloom_bytes.to_u32())
+        out.push_u32_le(std.hash.crc32c(bloom))
+        out.push_bytes(bloom)
+    }
+    out.push_u64_le(raw_bytes.len())
+    out.push_bytes(comp)
+    out.into_vec()
+}
+
+@derive(Copy, Eq, Show)
+pub enum FtsFormat {
+    V1,
+    V2FrontCoded,
+    V3BloomSkip,
+}
+
+pub fn fts_format_for_header(hdr: tlog.format.TlogHeader) -> FtsFormat {
+    if hdr.has_fts_v3_skip() {
+        return .V3BloomSkip
+    }
+    if hdr.has_fts_v2() {
+        return .V2FrontCoded
+    }
+    .V1
+}
+
+pub fn decode_fts_map(fts_blob: [u8], fts_fmt: FtsFormat) -> std.Map<str, Vec<u32>> needs { tlog.zstd_ffi.ZstdNative } fails { IndexError } {
+    let is_v2_front_coded = !(fts_fmt is .V1)
+    let is_v3_skip = fts_fmt is .V3BloomSkip
+    let map: std.Map<str, Vec<u32>> = std.Map.new()
+    if fts_blob.is_empty() {
+        return map
+    }
+    let off: u64 = if is_v3_skip {
+        if fts_blob.len() < tlog.format.FTS_BLOOM_HEADER_SIZE + 8u64 {
+            fail IndexError.Corrupt { msg: "truncated fts v3 header" }
+        }
+        let bloom_bytes = std.bytes.load_u32_le(fts_blob, 0u64).to_u64()
+        let bloom_crc = std.bytes.load_u32_le(fts_blob, 4u64)
+        if !valid_bloom_bytes(bloom_bytes) {
+            fail IndexError.Corrupt { msg: "invalid fts v3 bloom size" }
+        }
+        let prefix_len = tlog.format.FTS_BLOOM_HEADER_SIZE + bloom_bytes
+        if fts_blob.len() < prefix_len + 8u64 {
+            fail IndexError.Corrupt { msg: "truncated fts v3 bloom" }
+        }
+        if std.hash.crc32c(fts_blob[tlog.format.FTS_BLOOM_HEADER_SIZE..prefix_len]) != bloom_crc {
+            fail IndexError.Corrupt { msg: "corrupt fts v3 bloom crc" }
+        }
+        prefix_len
+    } else {
+        0u64
+    }
+    if fts_blob.len() < off + 8u64 {
+        fail IndexError.Corrupt { msg: "truncated fts header" }
+    }
+    let raw_len = std.bytes.load_u64_le(fts_blob, off)
+    let raw = tlog.zstd_ffi.decompress(fts_blob[(off + 8u64)..fts_blob.len()], raw_len) catch {
+        e => fail IndexError.FfiZstd { err: e },
+    }
+    let r = std.bytes.Reader.new(raw)
+    let count = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+    let cur_tok = std.bytes.Bytes.new()
+    for _ in 0u64..count {
+        let tok = if is_v2_front_coded {
+            let cp = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+            let suf = tlog.record.read_bytes_len(mut r) catch { e => fail IndexError.Record { err: e } }
+            if cp > cur_tok.len() {
+                fail IndexError.Corrupt { msg: "invalid fts front-code prefix" }
+            }
+            cur_tok.truncate(cp)
+            cur_tok.push_bytes(suf)
+            std.text.from_utf8_slice(cur_tok.view_of()) catch { _ => fail IndexError.Corrupt { msg: "bad fts utf8" } }
+        } else {
+            tlog.record.read_str_len(mut r) catch { e => fail IndexError.Record { err: e } }
+        }
+        let n_bids = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+        let list: Vec<u32> = Vec.with_capacity(n_bids)
+        let cur: u32 = 0u32
+        for _ in 0u64..n_bids {
+            let delta = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+            cur = cur + delta.to_u32()
+            list.push(cur)
+        }
+        map.insert(tok, list)
+    }
+    map
+}
+
+priv fn intersect_sorted_u32(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < a.len() && ib < b.len() {
+        let va = a[ia]
+        let vb = b[ib]
+        if va == vb {
+            out.push(va)
+            ia += 1u64
+            ib += 1u64
+        } else if va < vb {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    out
+}
+
+pub fn query_fts_candidates_fd(
+    fd: std.os.Fd,
+    dctx_h: u64,
+    fts_offset: u64,
+    fts_len: u64,
+    fts_fmt: FtsFormat,
+    query_tokens: Vec<str>,
+) -> Vec<u32> needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { IndexError } {
+    let is_v2_front_coded = !(fts_fmt is .V1)
+    let is_v3_skip = fts_fmt is .V3BloomSkip
+    if fts_len == 0u64 || query_tokens.is_empty() {
+        return []
+    }
+    let body_off = fts_offset
+    let body_len = fts_len
+    if is_v3_skip {
+        if fts_len < tlog.format.FTS_BLOOM_HEADER_SIZE + 8u64 {
+            fail IndexError.Corrupt { msg: "truncated fts v3 header" }
+        }
+        let hdr_b = std.sys.Fs.read_exact_at(fd, fts_offset, tlog.format.FTS_BLOOM_HEADER_SIZE) catch {
+            e => fail IndexError.Io { err: e },
+        }
+        let bloom_bytes = std.bytes.load_u32_le(hdr_b, 0u64).to_u64()
+        let bloom_crc = std.bytes.load_u32_le(hdr_b, 4u64)
+        if !valid_bloom_bytes(bloom_bytes) {
+            fail IndexError.Corrupt { msg: "invalid fts v3 bloom size" }
+        }
+        let prefix_len = tlog.format.FTS_BLOOM_HEADER_SIZE + bloom_bytes
+        if fts_len < prefix_len + 8u64 {
+            fail IndexError.Corrupt { msg: "truncated fts v3 bloom" }
+        }
+        let bloom = std.sys.Fs.read_exact_at(fd, fts_offset + tlog.format.FTS_BLOOM_HEADER_SIZE, bloom_bytes) catch {
+            e => fail IndexError.Io { err: e },
+        }
+        if std.hash.crc32c(bloom) != bloom_crc {
+            fail IndexError.Corrupt { msg: "corrupt fts v3 bloom crc" }
+        }
+        for qt in query_tokens {
+            if !bloom_may_contain_token(bloom, qt) {
+                return []
+            }
+        }
+        body_off = fts_offset + prefix_len
+        body_len = fts_len - prefix_len
+    }
+    if body_len < 8u64 {
+        fail IndexError.Corrupt { msg: "truncated fts header" }
+    }
+    let fts_bytes = std.sys.Fs.read_exact_at(fd, body_off, body_len) catch {
+        e => fail IndexError.Io { err: e },
+    }
+    let want_set: std.Set<str> = std.Set.new()
+    let max_tok = query_tokens[0].clone()
+    for qt in query_tokens {
+        if qt > max_tok {
+            max_tok = qt.clone()
+        }
+        let _ = want_set.insert(qt.clone())
+    }
+    let raw_len = std.bytes.load_u64_le(fts_bytes, 0u64)
+    let raw = tlog.zstd_ffi.decompress_ctx(dctx_h, fts_bytes[8u64..fts_bytes.len()], raw_len) catch {
+        e => fail IndexError.FfiZstd { err: e },
+    }
+    let r = std.bytes.Reader.new(raw)
+    let count = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+    let matched_lists: Vec<Vec<u32>> = []
+    let cur_tok = std.bytes.Bytes.new()
+    for _ in 0u64..count {
+        let tok_str = if is_v2_front_coded {
+            let cp = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+            let suf = tlog.record.read_bytes_len(mut r) catch { e => fail IndexError.Record { err: e } }
+            if cp > cur_tok.len() {
+                fail IndexError.Corrupt { msg: "invalid fts front-code prefix" }
+            }
+            cur_tok.truncate(cp)
+            cur_tok.push_bytes(suf)
+            std.text.from_utf8_slice(cur_tok.view_of()) catch { _ => fail IndexError.Corrupt { msg: "bad fts utf8" } }
+        } else {
+            let tok_len = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+            let .Some(tok_bytes) = r.take(tok_len) else { fail IndexError.Corrupt { msg: "truncated fts token" } }
+            std.text.from_utf8_slice(tok_bytes) catch { _ => fail IndexError.Corrupt { msg: "bad fts utf8" } }
+        }
+        // Sorted keys: stop immediately once past the lexicographically largest query token!
+        if tok_str > max_tok {
+            break
+        }
+        let n_bids = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+        if want_set.contains_str(tok_str) {
+            let list: Vec<u32> = Vec.with_capacity(n_bids)
+            let cur: u32 = 0u32
+            for _ in 0u64..n_bids {
+                let delta = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+                cur = cur + delta.to_u32()
+                list.push(cur)
+            }
+            matched_lists.push(list)
+            if matched_lists.len() == want_set.len() {
+                break
+            }
+        } else {
+            for _ in 0u64..n_bids {
+                let _ = tlog.record.read_varint(mut r) catch { e => fail IndexError.Record { err: e } }
+            }
+        }
+    }
+    if matched_lists.len() < want_set.len() {
+        return []
+    }
+    let acc = matched_lists[0].clone()
+    for i in 1u64..matched_lists.len() {
+        acc = intersect_sorted_u32(acc, matched_lists[i])
+        if acc.is_empty() {
+            return acc
+        }
+    }
+    acc
+}
+
+pub fn load_dict_file(path: str) -> (Vec<u8>, std.compress.zstd.Dict) needs { std.sys.Fs } fails { IndexError } {
+    let raw = std.sys.Fs.read(path) catch { e => fail IndexError.Io { err: e } }
+    let d = tlog.codec.load_dict(raw) catch { e => fail IndexError.Codec { err: e } }
+    (raw, d)
+}
+
+pub fn resolve_dict_for_archive(
+    archive_path: str,
+    explicit_dict_path: Option<str>,
+    header: tlog.format.TlogHeader,
+) -> Option<(Vec<u8>, std.compress.zstd.Dict)> needs { std.sys.Fs } fails { IndexError } {
+    if !header.has_dict() {
+        return .None
+    }
+    if explicit_dict_path is .Some(dp) {
+        let (raw, d) = load_dict_file(dp)?
+        let did = d.id()
+        if header.dict_id != 0u32 && did != header.dict_id {
+            fail IndexError.DictMismatch
+        }
+        return .Some((raw, d))
+    }
+    let flavor = std.path.host_flavor()
+    let sib = if std.path.parent_view_in(flavor, archive_path) is .Some(dir) {
+        std.path.join_in(flavor, dir.to_owned(), "corpus.zdict")
+    } else {
+        "corpus.zdict"
+    }
+    let exists = std.sys.Fs.exists(sib) catch { e => fail IndexError.Io { err: e } }
+    if !exists {
+        fail IndexError.DictMissing { path: sib }
+    }
+    let (raw, d) = load_dict_file(sib)?
+    let did = d.id()
+    if header.dict_id != 0u32 && did != header.dict_id {
+        fail IndexError.DictMismatch
+    }
+    .Some((raw, d))
+}
+
+pub fn open_pool_cache_fd(
+    fd: std.os.Fd,
+    dctx_h: u64,
+    hdr: tlog.format.TlogHeader,
+    file_len: u64,
+    dict_raw: Option<[u8]>,
+    fallback_dict: Option<std.compress.zstd.Dict>,
+    eager_all_pages: bool,
+) -> tlog.pool.PagedPoolCache needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { IndexError } {
+    if !hdr.has_line_pool() {
+        return tlog.pool.PagedPoolCache.empty()
+    }
+    let ph_off = tlog.format.HEADER_SIZE
+    if file_len < ph_off + tlog.format.POOL_HEADER_SIZE + tlog.format.FOOTER_SIZE {
+        fail IndexError.Format { err: tlog.format.FormatError.Truncated }
+    }
+    let ph_bytes = std.sys.Fs.read_exact_at(fd, ph_off, tlog.format.POOL_HEADER_SIZE) catch {
+        e => fail IndexError.Io { err: e },
+    }
+    let ph = tlog.format.PoolHeader.decode(ph_bytes) catch { e => fail IndexError.Format { err: e } }
+    let body_off = ph_off + tlog.format.POOL_HEADER_SIZE
+    if body_off + ph.comp_len > file_len - tlog.format.FOOTER_SIZE {
+        fail IndexError.Corrupt { msg: "line pool bounds invalid" }
+    }
+
+    if hdr.has_paged_line_pool() {
+        if ph.comp_len < tlog.format.PAGED_POOL_DIR_HEADER_SIZE {
+            fail IndexError.Corrupt { msg: "truncated paged pool dir header" }
+        }
+        let dh_bytes = std.sys.Fs.read_exact_at(fd, body_off, tlog.format.PAGED_POOL_DIR_HEADER_SIZE) catch {
+            e => fail IndexError.Io { err: e },
+        }
+        let page_count = std.bytes.load_u32_le(dh_bytes, 0u64).to_u64()
+        let dict_page_count = std.bytes.load_u16_le(dh_bytes, 4u64)
+        let dir_total = tlog.format.PAGED_POOL_DIR_HEADER_SIZE + page_count * tlog.format.PAGED_POOL_ENTRY_SIZE
+        if dir_total > ph.comp_len {
+            fail IndexError.Corrupt { msg: "paged pool dir bounds invalid" }
+        }
+        let dir_bytes = std.sys.Fs.read_exact_at(fd, body_off, dir_total) catch {
+            e => fail IndexError.Io { err: e },
+        }
+        if std.hash.crc32c(dir_bytes) != ph.crc32c {
+            fail IndexError.Format { err: tlog.format.FormatError.BadCrc }
+        }
+        let pages: Vec<tlog.pool.PagedPoolPageMeta> = Vec.with_capacity(page_count)
+        let loaded_flags: Vec<u8> = Vec.zeroed_u8(page_count)
+        let loaded_pages: Vec<tlog.pool.LinePoolView> = Vec.with_capacity(page_count)
+        let cur_off = body_off + dir_total
+        for i in 0u64..page_count {
+            let pe = tlog.format.PoolPageEntry.decode_at(
+                dir_bytes,
+                tlog.format.PAGED_POOL_DIR_HEADER_SIZE + i * tlog.format.PAGED_POOL_ENTRY_SIZE,
+            ) catch {
+                e => fail IndexError.Format { err: e },
+            }
+            if cur_off + pe.comp_len.to_u64() > body_off + ph.comp_len {
+                fail IndexError.Corrupt { msg: "paged pool page out of bounds" }
+            }
+            pages.push(tlog.pool.PagedPoolPageMeta { entry: pe, file_offset: cur_off })
+            loaded_pages.push(tlog.pool.LinePoolView {})
+            cur_off += pe.comp_len.to_u64()
+        }
+        let cache = tlog.pool.PagedPoolCache {
+            is_paged: true,
+            pages: pages,
+            dict_page_count: dict_page_count,
+            loaded_flags: loaded_flags,
+            loaded_pages: loaded_pages,
+        }
+        if eager_all_pages {
+            for i in 0u64..page_count {
+                tlog.pool.load_paged_pool_page(fd, dctx_h, i, mut cache)?
+            }
+        }
+        // Only decompress tail dict_page_count pages to build prefix dict!
+        if hdr.uses_pool_prefix_dict() && dict_page_count > 0u16 && dict_page_count.to_u64() <= page_count {
+            let first_dp = page_count - dict_page_count.to_u64()
+            let pfx_buf = std.bytes.Bytes.new()
+            for k in first_dp..page_count {
+                tlog.pool.load_paged_pool_page(fd, dctx_h, k, mut cache)?
+                if k > first_dp {
+                    pfx_buf.push_byte('\n')
+                }
+                pfx_buf.push_bytes(cache.loaded_pages[k].raw_bytes)
+            }
+            cache.dict_raw_bytes = pfx_buf.into_vec()
+        }
+        return cache
+    }
+
+    // Solid LinePool (v2 / archival v3)
+    let comp = std.sys.Fs.read_exact_at(fd, body_off, ph.comp_len) catch {
+        e => fail IndexError.Io { err: e },
+    }
+    if std.hash.crc32c(comp) != ph.crc32c {
+        fail IndexError.Format { err: tlog.format.FormatError.BadCrc }
+    }
+    let ddict_h: u64 = if dict_raw is .Some(dr) {
+        tlog.zstd_ffi.ddict_create(dr, tlog.zstd_ffi.DictContentKind.Auto) catch { e => fail IndexError.FfiZstd { err: e } }
+    } else {
+        0u64
+    }
+    let dec_res: Result<Vec<u8>, IndexError> = try {
+        Result.Ok(tlog.codec.decompress_bytes_any(dctx_h, comp, ph.raw_len, ddict_h, fallback_dict) catch {
+            e => fail IndexError.Codec { err: e },
+        })
+    } catch {
+        e => Result.Err(e),
+    }
+    tlog.zstd_ffi.ddict_free(ddict_h)
+    let raw = match dec_res {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+    if raw.len() != ph.raw_len {
+        fail IndexError.Corrupt { msg: "line pool raw length mismatch" }
+    }
+    let c = tlog.pool.PagedPoolCache.from_solid(tlog.pool.build_view_from_raw(raw))
+    c.bytes_decompressed_delta = ph.raw_len
+    c
+}
+
+pub fn write_tlog_archive_v2(
+    out_path: str,
+    conv_id: str,
+    enc: tlog.codec.EncodedArchiveData,
+    has_compact_pair: bool,
+    compacted_wal_seq: u64,
+) needs { std.sys.Fs } fails { IndexError } {
+    let wflags = WriteArchiveFlags {
+        has_compact_pair: has_compact_pair,
+        has_dict: enc.has_dict,
+        pool_is_paged: enc.pool_is_paged,
+        pool_as_prefix_dict: enc.pool_as_prefix_dict,
+        fts_is_v2: enc.fts_v2,
+        fts_v3_skip: enc.fts_v3_skip,
+        has_record_v3: enc.has_record_v3,
+        full_no_trailing_nl: enc.full_no_trailing_nl,
+        compact_no_trailing_nl: enc.compact_no_trailing_nl,
+    }
+    write_tlog_with_fts_v2(
+        out_path,
+        conv_id,
+        enc.blocks,
+        enc.pool_raw_len,
+        enc.pool_comp_bytes,
+        enc.fts_blob,
+        enc.total_full_lines,
+        enc.total_compact_lines,
+        compacted_wal_seq,
+        enc.used_dict_id,
+        wflags,
+    )?
+}
+
+pub fn write_tlog_archive(
+    out_path: str,
+    conv_id: str,
+    blocks: Vec<tlog.codec.EncodedBlock>,
+    total_full_lines: u64,
+    total_compact_lines: u64,
+    has_compact_pair: bool,
+    compacted_wal_seq: u64,
+    dict: Option<std.compress.zstd.Dict>,
+) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { IndexError } {
+    let postings: std.Map<str, Vec<u32>> = std.Map.new()
+    for i in 0u64..blocks.len() {
+        index_block_tokens(blocks[i].metas, i.to_u32(), mut postings)
+    }
+    let fts_blob = build_fts_blob_level(postings, 0i32, false)?
+    let has_dict = dict.is_some()
+    let dict_id: u32 = if dict is .Some(d) { d.id() } else { 0u32 }
+    let wflags = WriteArchiveFlags {
+        has_compact_pair: has_compact_pair,
+        has_dict: has_dict,
+    }
+    write_tlog_with_fts_v2(
+        out_path,
+        conv_id,
+        blocks,
+        0u64,
+        [],
+        fts_blob,
+        total_full_lines,
+        total_compact_lines,
+        compacted_wal_seq,
+        dict_id,
+        wflags,
+    )?
+}
+
+pub fn write_tlog_with_fts_v2(
+    out_path: str,
+    conv_id: str,
+    blocks: Vec<tlog.codec.EncodedBlock>,
+    pool_raw_len: u64,
+    pool_comp_bytes: [u8],
+    fts_blob: [u8],
+    total_full_lines: u64,
+    total_compact_lines: u64,
+    compacted_wal_seq: u64,
+    dict_id: u32,
+    wflags: WriteArchiveFlags,
+) needs { std.sys.Fs } fails { IndexError } {
+    let has_pool = pool_raw_len > 0u64 && !pool_comp_bytes.is_empty()
+    let pool_section_len: u64 = if has_pool {
+        tlog.format.POOL_HEADER_SIZE + pool_comp_bytes.len()
+    } else {
+        0u64
+    }
+    let payload_bytes: u64 = 0u64
+    for blk in blocks {
+        payload_bytes += blk.comp_bytes.len()
+    }
+    let index_raw_len = blocks.len() * tlog.format.BLOCK_META_SIZE
+    let index_len = index_raw_len + 4u64
+    let total_size = tlog.format.HEADER_SIZE + pool_section_len + payload_bytes + index_len + fts_blob.len() + tlog.format.FOOTER_SIZE
+    let out = std.bytes.Bytes.with_capacity(total_size)
+
+    let flags: u32 = tlog.format.FLAG_INDEX_HAS_CRC32C
+    if wflags.has_compact_pair {
+        flags = flags | tlog.format.FLAG_HAS_COMPACT_PAIR
+    }
+    if wflags.has_dict {
+        flags = flags | tlog.format.FLAG_HAS_DICT
+    }
+    if !fts_blob.is_empty() {
+        flags = flags | tlog.format.FLAG_HAS_FTS_INDEX
+        if wflags.fts_is_v2 {
+            flags = flags | tlog.format.FLAG_FTS_V2_FRONT_CODED
+        }
+        if wflags.fts_v3_skip {
+            flags = flags | tlog.format.FLAG_FTS_V3_SKIP
+        }
+    }
+    if has_pool {
+        flags = flags | tlog.format.FLAG_HAS_LINE_POOL
+        if wflags.pool_is_paged {
+            flags = flags | tlog.format.FLAG_PAGED_LINE_POOL
+        }
+        if wflags.pool_as_prefix_dict {
+            flags = flags | tlog.format.FLAG_POOL_AS_PREFIX_DICT
+        }
+    }
+    if wflags.has_record_v3 {
+        flags = flags | tlog.format.FLAG_RECORD_V3_COMPACT
+    }
+    if wflags.full_no_trailing_nl {
+        flags = flags | tlog.format.FLAG_FULL_NO_TRAILING_NL
+    }
+    if wflags.compact_no_trailing_nl {
+        flags = flags | tlog.format.FLAG_COMPACT_NO_TRAILING_NL
+    }
+
+    let hdr = tlog.format.TlogHeader {
+        flags: flags,
+        dict_id: dict_id,
+        block_count: blocks.len(),
+        total_full_lines: total_full_lines,
+        total_compact_lines: total_compact_lines,
+        compacted_wal_seq: compacted_wal_seq,
+        conv_id: conv_id.clone(),
+    }
+    let hdr_bytes = hdr.encode() catch { e => fail IndexError.Format { err: e } }
+    out.push_bytes(hdr_bytes)
+
+    if has_pool {
+        // For paged LinePool, CRC32C covers the directory bytes (8 + page_count * 16) for <0.01ms header verification.
+        let crc_bytes: [u8] = if wflags.pool_is_paged && pool_comp_bytes.len() >= tlog.format.PAGED_POOL_DIR_HEADER_SIZE {
+            let pcnt = std.bytes.load_u32_le(pool_comp_bytes, 0u64).to_u64()
+            let dlen = tlog.format.PAGED_POOL_DIR_HEADER_SIZE + pcnt * tlog.format.PAGED_POOL_ENTRY_SIZE
+            if dlen <= pool_comp_bytes.len() { pool_comp_bytes[0u64..dlen] } else { pool_comp_bytes }
+        } else {
+            pool_comp_bytes
+        }
+        let ph = tlog.format.PoolHeader {
+            raw_len: pool_raw_len,
+            comp_len: pool_comp_bytes.len(),
+            crc32c: std.hash.crc32c(crc_bytes),
+        }
+        out.push_bytes(ph.encode())
+        out.push_bytes(pool_comp_bytes)
+    }
+
+    let metas_buf = std.bytes.Bytes.with_capacity(index_len)
+    for blk in blocks {
+        let off = out.len()
+        out.push_bytes(blk.comp_bytes)
+        let bm = tlog.format.BlockMeta {
+            file_offset: off,
+            comp_len: blk.comp_bytes.len().to_u32(),
+            raw_len: blk.raw_len,
+            first_line: blk.first_line,
+            line_count: blk.line_count,
+            min_step: blk.min_step,
+            max_step: blk.max_step,
+            type_bitmask: blk.type_bitmask,
+            source_bitmask: blk.source_bitmask,
+            tool_bloom: blk.tool_bloom,
+        }
+        bm.encode_into(mut metas_buf)
+    }
+
+    let index_offset = out.len()
+    let idx_crc = std.hash.crc32c(metas_buf.view_of())
+    metas_buf.push_u32_le(idx_crc)
+    out.push_bytes(metas_buf.view_of())
+    let fts_offset = out.len()
+    out.push_bytes(fts_blob)
+
+    let ftr = tlog.format.TlogFooter {
+        index_offset: index_offset,
+        index_len: index_len,
+        fts_offset: fts_offset,
+        fts_len: fts_blob.len(),
+    }
+    out.push_bytes(ftr.encode())
+    std.sys.Fs.write_atomic(out_path, out.view_of()) catch { e => fail IndexError.Io { err: e } }
+}
+
+pub fn read_header_at_path(path: str) -> tlog.format.TlogHeader needs { std.sys.Fs } fails { IndexError } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail IndexError.Io { err: e } }
+    if st.len < tlog.format.HEADER_SIZE {
+        fail IndexError.Format { err: tlog.format.FormatError.Truncated }
+    }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read) catch { e => fail IndexError.Io { err: e } }
+    let hdr_bytes = std.sys.Fs.read_exact_at(fd, 0u64, tlog.format.HEADER_SIZE) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail IndexError.Io { err: e }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    tlog.format.TlogHeader.decode(hdr_bytes) catch { e => fail IndexError.Format { err: e } }
+}
+
+pub fn read_metadata_fd(
+    fd: std.os.Fd,
+    file_len: u64,
+) -> (tlog.format.TlogHeader, tlog.format.TlogFooter, Vec<tlog.format.BlockMeta>) needs { std.sys.Fs } fails { IndexError } {
+    if file_len < tlog.format.HEADER_SIZE + tlog.format.FOOTER_SIZE {
+        fail IndexError.Format { err: tlog.format.FormatError.Truncated }
+    }
+    let hdr_bytes = std.sys.Fs.read_exact_at(fd, 0u64, tlog.format.HEADER_SIZE) catch { e => fail IndexError.Io { err: e } }
+    let hdr = tlog.format.TlogHeader.decode(hdr_bytes) catch { e => fail IndexError.Format { err: e } }
+
+    let ftr_bytes = std.sys.Fs.read_exact_at(fd, file_len - tlog.format.FOOTER_SIZE, tlog.format.FOOTER_SIZE) catch { e => fail IndexError.Io { err: e } }
+    let ftr = tlog.format.TlogFooter.decode(ftr_bytes) catch { e => fail IndexError.Format { err: e } }
+
+    let has_idx_crc = hdr.has_index_crc32c()
+    let expected_idx_len = hdr.block_count * tlog.format.BLOCK_META_SIZE + if has_idx_crc { 4u64 } else { 0u64 }
+    if ftr.index_len != expected_idx_len || ftr.index_offset + ftr.index_len > file_len - tlog.format.FOOTER_SIZE {
+        fail IndexError.Corrupt { msg: "block index bounds invalid" }
+    }
+    if ftr.fts_offset + ftr.fts_len > file_len - tlog.format.FOOTER_SIZE {
+        fail IndexError.Corrupt { msg: "fts bounds invalid" }
+    }
+
+    let metas: Vec<tlog.format.BlockMeta> = Vec.with_capacity(hdr.block_count)
+    if ftr.index_len > 0u64 {
+        let idx_bytes = std.sys.Fs.read_exact_at(fd, ftr.index_offset, ftr.index_len) catch { e => fail IndexError.Io { err: e } }
+        if has_idx_crc {
+            let body_len = ftr.index_len - 4u64
+            let want_crc = std.bytes.load_u32_le(idx_bytes, body_len)
+            if std.hash.crc32c(idx_bytes[0u64..body_len]) != want_crc {
+                fail IndexError.Format { err: tlog.format.FormatError.BadCrc }
+            }
+        }
+        for i in 0u64..hdr.block_count {
+            let bm = tlog.format.BlockMeta.decode_at(idx_bytes, i * tlog.format.BLOCK_META_SIZE) catch {
+                e => fail IndexError.Format { err: e },
+            }
+            if bm.file_offset + bm.comp_len.to_u64() > ftr.index_offset {
+                fail IndexError.Corrupt { msg: "block data bounds invalid" }
+            }
+            metas.push(bm)
+        }
+    }
+    (hdr, ftr, metas)
+}
+
+pub fn resolve_archive_list(in_path: str, conv_id: Option<str>) -> (Vec<str>, bool) needs { std.sys.Fs } fails { IndexError } {
+    let st = std.sys.Fs.lstat(in_path) catch { e => fail IndexError.Io { err: e } }
+    if st.kind == .Dir {
+        let flavor = std.path.host_flavor()
+        if conv_id is .Some(cid) {
+            let direct = std.path.join_in(flavor, in_path, "${cid}.tlog")
+            let direct_exists = std.sys.Fs.exists(direct) catch { e => fail IndexError.Io { err: e } }
+            if direct_exists {
+                let hdr = read_header_at_path(direct)?
+                if hdr.conv_id == cid {
+                    return ([direct], true)
+                }
+            }
+            let entries = std.sys.Fs.list(in_path) catch { e => fail IndexError.Io { err: e } }
+            for e in entries {
+                if e.kind == .File && e.name.ends_with(".tlog") {
+                    let cand = std.path.join_in(flavor, in_path, e.name)
+                    let hdr = read_header_at_path(cand)?
+                    if hdr.conv_id == cid {
+                        return ([cand], true)
+                    }
+                }
+            }
+            return ([], true)
+        }
+        let entries = std.sys.Fs.list(in_path) catch { e => fail IndexError.Io { err: e } }
+        let paths: Vec<str> = []
+        for e in entries {
+            if e.kind == .File && e.name.ends_with(".tlog") {
+                paths.push(std.path.join_in(flavor, in_path, e.name))
+            }
+        }
+        paths.sort()
+        return (paths, true)
+    }
+    if conv_id is .Some(cid) {
+        let hdr = read_header_at_path(in_path)?
+        if hdr.conv_id != cid {
+            return ([], false)
+        }
+    }
+    ([in_path.clone()], false)
+}
+
+priv fn block_matches_meta(bm: tlog.format.BlockMeta, q: QuerySpec) -> bool {
+    if q.lines is .Some(lr) {
+        if bm.line_count == 0u16 {
+            return false
+        }
+        let last_line = bm.first_line + bm.line_count.to_u32() - 1u32
+        if last_line < lr.start || bm.first_line > lr.end {
+            return false
+        }
+    }
+    if q.steps is .Some(sr) {
+        if bm.max_step < sr.start || bm.min_step > sr.end {
+            return false
+        }
+    }
+    if q.rec_type is .Some(rt) {
+        let bit = tlog.format.type_bit_for(rt)
+        if (bm.type_bitmask & bit) == 0u16 {
+            return false
+        }
+    }
+    if q.role is .Some(rl) {
+        let bit = tlog.format.source_bit_for(rl)
+        if (bm.source_bitmask & bit) == 0u16 {
+            return false
+        }
+    }
+    if q.tool is .Some(tn) {
+        if !tlog.format.tool_bloom_may_contain(bm.tool_bloom, tn) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn record_matches_filter(meta: tlog.record.RecordMeta, line_idx: u64, q: QuerySpec) -> bool {
+    if q.lines is .Some(lr) {
+        if line_idx < lr.start.to_u64() || line_idx > lr.end.to_u64() {
+            return false
+        }
+    }
+    if q.steps is .Some(sr) {
+        if !meta.has_step_index || meta.step_index < sr.start || meta.step_index > sr.end {
+            return false
+        }
+    }
+    if q.rec_type is .Some(rt) {
+        if !std.text.eq_ignore_ascii_case(meta.rec_type, rt) {
+            return false
+        }
+    }
+    if q.role is .Some(rl) {
+        if !std.text.eq_ignore_ascii_case(meta.source, rl) {
+            return false
+        }
+    }
+    if q.tool is .Some(tn) {
+        let found = for t in meta.tool_names {
+            if t == tn {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    if q.keyword is .Some(kw) {
+        if !contains_case_insensitive_utf8(meta.search_text, kw) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn query_archive_cold(
+    archive_path: str,
+    q: QuerySpec,
+    explicit_dict_path: Option<str>,
+    is_dir_scan: bool,
+    dctx_h: u64,
+    mut matched_seen: u64,
+    mut matches: Vec<QueryMatch>,
+    mut tel: QueryTelemetry,
+) -> (tlog.format.TlogHeader, u64) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { IndexError } {
+    let st = std.sys.Fs.lstat(archive_path) catch { e => fail IndexError.Io { err: e } }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(archive_path), std.sys.OpenHow.Read) catch { e => fail IndexError.Io { err: e } }
+    let res: Result<(tlog.format.TlogHeader, tlog.format.TlogFooter, Vec<tlog.format.BlockMeta>), IndexError> = try {
+        Result.Ok(read_metadata_fd(fd, st.len)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let (hdr, ftr, metas) = match res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+
+    let want_compact = q.view is .Compact
+    if want_compact && !hdr.has_compact_pair() && hdr.block_count > 0u64 {
+        std.sys.Fs.close_quiet(move fd)
+        if is_dir_scan && q.conv_id.is_none() {
+            let wal_base = if hdr.total_full_lines > hdr.total_compact_lines { hdr.total_full_lines } else { hdr.total_compact_lines }
+            return (hdr, wal_base)
+        }
+        fail IndexError.NoCompactView { path: archive_path.clone() }
+    }
+
+    tel.archives_scanned += 1u64
+    tel.blocks_total += hdr.block_count
+
+    let cand_blocks: Vec<u32> = []
+    for i in 0u64..metas.len() {
+        if block_matches_meta(metas[i], q) {
+            cand_blocks.push(i.to_u32())
+        }
+    }
+
+    if cand_blocks.len() > 0u64 {
+        if q.keyword is .Some(kw) {
+            let qtoks = extract_index_tokens(kw)
+            if !qtoks.is_empty() && hdr.has_fts_index() && ftr.fts_len >= 8u64 {
+                let fts_hits = query_fts_candidates_fd(
+                    fd,
+                    dctx_h,
+                    ftr.fts_offset,
+                    ftr.fts_len,
+                    fts_format_for_header(hdr),
+                    qtoks,
+                ) catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail e
+                    },
+                }
+                cand_blocks = intersect_sorted_u32(cand_blocks, fts_hits)
+            }
+        }
+    }
+
+    if !cand_blocks.is_empty() {
+        let dict_res: Result<Option<(Vec<u8>, std.compress.zstd.Dict)>, IndexError> = try {
+            Result.Ok(resolve_dict_for_archive(archive_path, explicit_dict_path, hdr)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let dict_pair = match dict_res {
+            .Ok(d) => d,
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            },
+        }
+        let dict_raw_v: Vec<u8> = []
+        let dict_opt: Option<std.compress.zstd.Dict> = .None
+        if dict_pair is .Some((dr, d)) {
+            dict_raw_v = dr
+            dict_opt = .Some(d)
+        }
+        let dict_raw_opt: Option<[u8]> = if !dict_raw_v.is_empty() { .Some(dict_raw_v.view_of()) } else { .None }
+
+        let pool_res: Result<tlog.pool.PagedPoolCache, IndexError> = try {
+            Result.Ok(open_pool_cache_fd(fd, dctx_h, hdr, st.len, dict_raw_opt, dict_opt, false)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let pool_cache = match pool_res {
+            .Ok(pc) => pc,
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            },
+        }
+
+        let block_ddict_h: u64 = 0u64
+        let used_ref_on_solid = false
+        let used_ref_on_paged_dict = false
+        if hdr.uses_pool_prefix_dict() {
+            if pool_cache.is_paged && !pool_cache.dict_raw_bytes.is_empty() {
+                used_ref_on_paged_dict = true
+                block_ddict_h = tlog.zstd_ffi.ddict_create_ref(pool_cache.dict_raw_bytes, tlog.zstd_ffi.DictContentKind.RawContent) catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail IndexError.FfiZstd { err: e }
+                    },
+                }
+            } else if !pool_cache.solid_view.raw_bytes.is_empty() {
+                used_ref_on_solid = true
+                let pslice = tlog.codec.pool_prefix_slice(pool_cache.solid_view.raw_bytes)
+                block_ddict_h = tlog.zstd_ffi.ddict_create_ref(pslice, tlog.zstd_ffi.DictContentKind.RawContent) catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail IndexError.FfiZstd { err: e }
+                    },
+                }
+            }
+        } else if dict_raw_opt is .Some(dr) {
+            block_ddict_h = tlog.zstd_ffi.ddict_create_ref(dr, tlog.zstd_ffi.DictContentKind.Auto) catch {
+                e => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail IndexError.FfiZstd { err: e }
+                },
+            }
+        }
+
+        let want_search = q.keyword.is_some()
+        let meta_sel = tlog.record.DecodeSelect {
+            want_full: false,
+            want_compact: false,
+            want_meta: true,
+            want_search_text: want_search,
+        }
+        let render_sel = tlog.record.DecodeSelect {
+            want_full: !want_compact,
+            want_compact: want_compact,
+            want_meta: false,
+            want_search_text: false,
+        }
+
+        let loop_res: Result<(), IndexError> = try {
+            for bid in cand_blocks {
+                if q.limit is .Some(lim) {
+                    if matches.len() >= lim {
+                        break
+                    }
+                }
+                let bm = metas[bid.to_u64()]
+                let comp = std.sys.Fs.read_exact_at(fd, bm.file_offset, bm.comp_len.to_u64()) catch {
+                    e => fail IndexError.Io { err: e },
+                }
+                let raw_blk = tlog.codec.decompress_bytes_any(dctx_h, comp, bm.raw_len.to_u64(), block_ddict_h, dict_opt) catch {
+                    e => fail IndexError.Codec { err: e },
+                }
+                tel.blocks_decompressed += 1u64
+                tel.bytes_decompressed += bm.raw_len.to_u64()
+
+                let r = std.bytes.Reader.new(raw_blk)
+                let j: u64 = 0u64
+                while r.remaining() > 0u64 {
+                    let line_idx = bm.first_line.to_u64() + j
+                    if q.lines is .Some(lr) {
+                        if line_idx > lr.end.to_u64() {
+                            break
+                        }
+                        if line_idx < lr.start.to_u64() {
+                            let _ = tlog.record.skip_one_record(mut r) catch { e => fail IndexError.Record { err: e } }
+                            j += 1u64
+                            continue
+                        }
+                    }
+                    let rec_start = r.pos()
+                    if pool_cache.is_paged {
+                        let r_scan = std.bytes.Reader.new(raw_blk[rec_start..raw_blk.len()])
+                        tlog.record.load_record_pool_pages(fd, dctx_h, mut r_scan, mut pool_cache)?
+                    }
+                    // Decode metadata first; render JSON only for matching records!
+                    let need_filter = q.steps.is_some() || q.role.is_some() || q.rec_type.is_some() || q.tool.is_some() || q.keyword.is_some()
+                    let is_match = true
+                    let step_idx: u32 = 0u32
+                    let src_s = ""
+                    let typ_s = ""
+                    if need_filter {
+                        let r_meta = std.bytes.Reader.new(raw_blk[rec_start..raw_blk.len()])
+                        let dp_meta = tlog.record.decode_record_pair_with_pool(mut r_meta, meta_sel, pool_cache) catch {
+                            e => fail IndexError.Record { err: e },
+                        }
+                        step_idx = dp_meta.meta.step_index
+                        src_s = dp_meta.meta.source.clone()
+                        typ_s = dp_meta.meta.rec_type.clone()
+                        is_match = record_matches_filter(dp_meta.meta, line_idx, q)
+                    }
+                    let skipped = tlog.record.skip_one_record(mut r) catch { e => fail IndexError.Record { err: e } }
+                    if is_match {
+                        if matched_seen >= q.offset {
+                            let r_rend = std.bytes.Reader.new(raw_blk[rec_start..(rec_start + skipped)])
+                            let sel_emit = if need_filter {
+                                render_sel
+                            } else {
+                                tlog.record.DecodeSelect {
+                                    want_full: !want_compact,
+                                    want_compact: want_compact,
+                                    want_meta: true,
+                                    want_search_text: false,
+                                }
+                            }
+                            let dp = tlog.record.decode_record_pair_with_pool(mut r_rend, sel_emit, pool_cache) catch {
+                                e => fail IndexError.Record { err: e },
+                            }
+                            let line_bytes_opt = if want_compact { dp.compact_line } else { dp.full_line }
+                            if line_bytes_opt is .Some(line_bytes) {
+                                let rec_str = std.text.from_utf8_slice(line_bytes) catch {
+                                    _ => fail IndexError.Corrupt { msg: "invalid utf8 in record" },
+                                }
+                                let out_step = if need_filter { step_idx } else { dp.meta.step_index }
+                                let out_src = if need_filter { src_s } else { dp.meta.source.clone() }
+                                let out_typ = if need_filter { typ_s } else { dp.meta.rec_type.clone() }
+                                matches.push(QueryMatch {
+                                    conv_id: hdr.conv_id.clone(),
+                                    line_index: line_idx,
+                                    step_index: out_step,
+                                    source: out_src,
+                                    rec_type: out_typ,
+                                    record_json: rec_str,
+                                })
+                                if q.limit is .Some(lim) {
+                                    if matches.len() >= lim {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        matched_seen += 1u64
+                    }
+                    j += 1u64
+                }
+            }
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        tel.bytes_decompressed += pool_cache.bytes_decompressed_delta
+        tlog.zstd_ffi.ddict_free(block_ddict_h)
+        if used_ref_on_solid {
+            tlog.zstd_ffi.keep_bytes(pool_cache.solid_view.raw_bytes)
+        }
+        if used_ref_on_paged_dict {
+            tlog.zstd_ffi.keep_bytes(pool_cache.dict_raw_bytes)
+        }
+        tlog.zstd_ffi.keep_bytes(dict_raw_v)
+        std.sys.Fs.close_quiet(move fd)
+        match loop_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+    let wal_line_base = if hdr.total_full_lines > hdr.total_compact_lines {
+        hdr.total_full_lines
+    } else {
+        hdr.total_compact_lines
+    }
+    (hdr, wal_line_base)
+}
+
+pub fn format_query_json(res: QueryResult) -> Vec<u8> fails { IndexError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("matches")
+    w.begin_array()
+    for m in res.matches {
+        w.begin_object()
+        w.field_str("conv_id", m.conv_id)
+        w.field_u64("line_index", m.line_index)
+        w.field_u64("step_index", m.step_index.to_u64())
+        w.field_str("source", m.source)
+        w.field_str("type", m.rec_type)
+        w.field_raw("record", m.record_json) catch { _ => fail IndexError.Corrupt { msg: "invalid json in record" } }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("telemetry")
+    w.begin_object()
+    w.field_u64("archives_scanned", res.telemetry.archives_scanned)
+    w.field_u64("blocks_total", res.telemetry.blocks_total)
+    w.field_u64("blocks_decompressed", res.telemetry.blocks_decompressed)
+    w.field_u64("bytes_decompressed", res.telemetry.bytes_decompressed)
+    w.field_u64("wal_frames_scanned", res.telemetry.wal_frames_scanned)
+    w.field_f64("elapsed_ms", res.telemetry.elapsed_ms)
+    w.end_object()
+    w.end_object()
+    w.finish_bytes().into_vec()
+}

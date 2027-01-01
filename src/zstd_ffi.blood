@@ -1,0 +1,295 @@
+namespace tlog.zstd_ffi
+
+extern service ZstdNative {
+    fn compress_bound(src_len: std.ffi.CSize) -> std.ffi.CSize = "tlog_zstd_compress_bound"
+    fn cctx_create() -> u64 = "tlog_zstd_cctx_create"
+    fn cctx_free(cctx_h: u64) = "tlog_zstd_cctx_free"
+    fn dctx_create() -> u64 = "tlog_zstd_dctx_create"
+    fn dctx_free(dctx_h: u64) = "tlog_zstd_dctx_free"
+    fn compress(
+        src: [u8],
+        mut dst: [u8],
+        level: i32,
+        enable_ldm: i32,
+        window_log: i32,
+    ) -> i64 = "tlog_zstd_compress"
+    fn compress_with_dict(
+        src: [u8],
+        dict: [u8],
+        raw_content: i32,
+        mut dst: [u8],
+        level: i32,
+        enable_ldm: i32,
+        window_log: i32,
+    ) -> i64 = "tlog_zstd_compress_with_dict"
+    fn cdict_create(dict: [u8], raw_content: i32, level: i32) -> u64 = "tlog_zstd_cdict_create"
+    fn compress_using_cdict_ctx(
+        cctx_h: u64,
+        cdict_h: u64,
+        src: [u8],
+        mut dst: [u8],
+        level: i32,
+        dict_len_hint: i32,
+    ) -> i64 = "tlog_zstd_compress_using_cdict_ctx"
+    fn compress_ref_prefix_ctx(
+        cctx_h: u64,
+        dict: [u8],
+        src: [u8],
+        mut dst: [u8],
+        level: i32,
+        enable_ldm: i32,
+        window_log: i32,
+        nb_workers: i32,
+    ) -> i64 = "tlog_zstd_compress_ref_prefix_ctx"
+    fn cdict_free(cdict_h: u64) = "tlog_zstd_cdict_free"
+    fn ddict_create(dict: [u8], raw_content: i32) -> u64 = "tlog_zstd_ddict_create"
+    fn ddict_create_ref(dict: [u8], raw_content: i32) -> u64 = "tlog_zstd_ddict_create_ref"
+    fn frame_content_size(src: [u8]) -> i64 = "tlog_zstd_frame_content_size"
+    fn decompress(src: [u8], mut dst: [u8]) -> i64 = "tlog_zstd_decompress"
+    fn decompress_ctx(dctx_h: u64, src: [u8], mut dst: [u8]) -> i64 = "tlog_zstd_decompress_ctx"
+    fn decompress_using_ddict_ctx(dctx_h: u64, ddict_h: u64, src: [u8], mut dst: [u8]) -> i64 = "tlog_zstd_decompress_using_ddict_ctx"
+    fn ddict_free(ddict_h: u64) = "tlog_zstd_ddict_free"
+    fn train_dict(
+        samples: [u8],
+        sample_sizes: [std.ffi.CSize],
+        mut dst: [u8],
+    ) -> i64 = "tlog_zstd_train_dict"
+    fn get_dict_id(dict: [u8]) -> u32 = "tlog_zstd_get_dict_id"
+}
+
+@derive(Copy, Eq, Show)
+pub enum DictContentKind {
+    Auto,
+    RawContent,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LdmMode {
+    Off,
+    On,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FfiZstdError {
+    CompressFailed { code: i64 },
+    DecompressFailed { code: i64 },
+    DictCreateFailed,
+    TrainFailed { code: i64 },
+}
+
+priv fn dict_kind_i32(k: DictContentKind) -> i32 {
+    match k {
+        .Auto => 0i32,
+        .RawContent => 1i32,
+    }
+}
+
+priv fn ldm_i32(m: LdmMode) -> i32 {
+    match m {
+        .Off => 0i32,
+        .On => 1i32,
+    }
+}
+
+priv fn compress_bound(src_len: u64) -> u64 needs { ZstdNative } {
+    ZstdNative.compress_bound(std.ffi.CSize.from_u64(src_len)).to_u64()
+}
+
+pub fn keep_bytes(_b: [u8]) {}
+
+pub fn cctx_create() -> u64 needs { ZstdNative } {
+    ZstdNative.cctx_create()
+}
+
+pub fn cctx_free(cctx_h: u64) needs { ZstdNative } {
+    if cctx_h != 0u64 {
+        ZstdNative.cctx_free(cctx_h)
+    }
+}
+
+pub fn dctx_create() -> u64 needs { ZstdNative } {
+    ZstdNative.dctx_create()
+}
+
+pub fn dctx_free(dctx_h: u64) needs { ZstdNative } {
+    if dctx_h != 0u64 {
+        ZstdNative.dctx_free(dctx_h)
+    }
+}
+
+pub fn compress(src: [u8], level: i32, ldm: LdmMode, window_log: i32) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = compress_bound(src.len())
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.compress(src, mut dst, level, ldm_i32(ldm), window_log)
+    if written < 0i64 {
+        fail FfiZstdError.CompressFailed { code: written }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn compress_with_dict(
+    src: [u8],
+    dict: [u8],
+    kind: DictContentKind,
+    level: i32,
+    ldm: LdmMode,
+    window_log: i32,
+) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = compress_bound(src.len())
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.compress_with_dict(src, dict, dict_kind_i32(kind), mut dst, level, ldm_i32(ldm), window_log)
+    if written < 0i64 {
+        fail FfiZstdError.CompressFailed { code: written }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn cdict_create(dict: [u8], kind: DictContentKind, level: i32) -> u64 needs { ZstdNative } fails { FfiZstdError } {
+    let h = ZstdNative.cdict_create(dict, dict_kind_i32(kind), level)
+    if h == 0u64 {
+        fail FfiZstdError.DictCreateFailed
+    }
+    h
+}
+
+pub fn compress_using_cdict_ctx(
+    cctx_h: u64,
+    cdict_h: u64,
+    src: [u8],
+    level: i32,
+    dict_len_hint: i32,
+) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = compress_bound(src.len())
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.compress_using_cdict_ctx(cctx_h, cdict_h, src, mut dst, level, dict_len_hint)
+    if written < 0i64 {
+        fail FfiZstdError.CompressFailed { code: written }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn compress_ref_prefix_ctx(
+    cctx_h: u64,
+    dict: [u8],
+    src: [u8],
+    level: i32,
+    ldm: LdmMode,
+    window_log: i32,
+    nb_workers: i32,
+) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = compress_bound(src.len())
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.compress_ref_prefix_ctx(cctx_h, dict, src, mut dst, level, ldm_i32(ldm), window_log, nb_workers)
+    if written < 0i64 {
+        fail FfiZstdError.CompressFailed { code: written }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn cdict_free(cdict_h: u64) needs { ZstdNative } {
+    if cdict_h != 0u64 {
+        ZstdNative.cdict_free(cdict_h)
+    }
+}
+
+pub fn ddict_create(dict: [u8], kind: DictContentKind) -> u64 needs { ZstdNative } fails { FfiZstdError } {
+    let h = ZstdNative.ddict_create(dict, dict_kind_i32(kind))
+    if h == 0u64 {
+        fail FfiZstdError.DictCreateFailed
+    }
+    h
+}
+
+pub fn ddict_create_ref(dict: [u8], kind: DictContentKind) -> u64 needs { ZstdNative } fails { FfiZstdError } {
+    let h = ZstdNative.ddict_create_ref(dict, dict_kind_i32(kind))
+    if h == 0u64 {
+        fail FfiZstdError.DictCreateFailed
+    }
+    h
+}
+
+pub const MAX_DECOMPRESS_BYTES: u64 = 268_435_456
+
+priv fn validate_decompress_cap(src: [u8], expected_raw_len: u64) -> u64 needs { ZstdNative } fails { FfiZstdError } {
+    if expected_raw_len > MAX_DECOMPRESS_BYTES {
+        fail FfiZstdError.DecompressFailed { code: -2001i64 }
+    }
+    let fcs = ZstdNative.frame_content_size(src)
+    if fcs < -1i64 {
+        fail FfiZstdError.DecompressFailed { code: -2002i64 }
+    }
+    if fcs >= 0i64 && fcs.to_u64() != expected_raw_len {
+        fail FfiZstdError.DecompressFailed { code: -2003i64 }
+    }
+    if expected_raw_len == 0u64 { 64u64 } else { expected_raw_len }
+}
+
+pub fn decompress(src: [u8], expected_raw_len: u64) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = validate_decompress_cap(src, expected_raw_len)?
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.decompress(src, mut dst)
+    if written < 0i64 {
+        fail FfiZstdError.DecompressFailed { code: written }
+    }
+    if expected_raw_len > 0u64 && written.to_u64() != expected_raw_len {
+        fail FfiZstdError.DecompressFailed { code: -2004i64 }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn decompress_ctx(dctx_h: u64, src: [u8], expected_raw_len: u64) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = validate_decompress_cap(src, expected_raw_len)?
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.decompress_ctx(dctx_h, src, mut dst)
+    if written < 0i64 {
+        fail FfiZstdError.DecompressFailed { code: written }
+    }
+    if expected_raw_len > 0u64 && written.to_u64() != expected_raw_len {
+        fail FfiZstdError.DecompressFailed { code: -2004i64 }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn decompress_using_ddict_ctx(dctx_h: u64, ddict_h: u64, src: [u8], expected_raw_len: u64) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let cap = validate_decompress_cap(src, expected_raw_len)?
+    let dst: Vec<u8> = Vec.zeroed_u8(cap)
+    let written = ZstdNative.decompress_using_ddict_ctx(dctx_h, ddict_h, src, mut dst)
+    if written < 0i64 {
+        fail FfiZstdError.DecompressFailed { code: written }
+    }
+    if expected_raw_len > 0u64 && written.to_u64() != expected_raw_len {
+        fail FfiZstdError.DecompressFailed { code: -2004i64 }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn ddict_free(ddict_h: u64) needs { ZstdNative } {
+    if ddict_h != 0u64 {
+        ZstdNative.ddict_free(ddict_h)
+    }
+}
+
+pub fn train_dict(samples: [u8], sizes: Vec<u64>, dict_capacity: u64) -> Vec<u8> needs { ZstdNative } fails { FfiZstdError } {
+    let csizes: Vec<std.ffi.CSize> = Vec.with_capacity(sizes.len())
+    for s in sizes {
+        csizes.push(std.ffi.CSize.from_u64(s))
+    }
+    let dst: Vec<u8> = Vec.zeroed_u8(dict_capacity)
+    let written = ZstdNative.train_dict(samples, csizes, mut dst)
+    if written < 0i64 {
+        fail FfiZstdError.TrainFailed { code: written }
+    }
+    dst.truncate(written.to_u64())
+    dst
+}
+
+pub fn get_dict_id(dict: [u8]) -> u32 needs { ZstdNative } {
+    ZstdNative.get_dict_id(dict)
+}

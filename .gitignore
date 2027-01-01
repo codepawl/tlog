@@ -1,0 +1,11 @@
+build/
+staging/
+*.tlog
+*.wal
+*.lock
+*.tmp
+*.zdict
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store

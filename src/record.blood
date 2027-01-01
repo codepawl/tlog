@@ -1,0 +1,2387 @@
+namespace tlog.record
+
+@derive(Copy, Eq, Show)
+pub enum RecordError {
+    Corrupt,
+    JsonBad,
+    Unsupported,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DecodeSelect {
+    pub want_full: bool = true,
+    pub want_compact: bool = false,
+    pub want_meta: bool = false,
+    pub want_search_text: bool = false,
+}
+
+pub fn DecodeSelect.both() -> DecodeSelect {
+    DecodeSelect { want_full: true, want_compact: true, want_meta: false, want_search_text: false }
+}
+
+pub fn DecodeSelect.full_only() -> DecodeSelect {
+    DecodeSelect { want_full: true, want_compact: false, want_meta: false, want_search_text: false }
+}
+
+pub fn DecodeSelect.compact_only() -> DecodeSelect {
+    DecodeSelect { want_full: false, want_compact: true, want_meta: false, want_search_text: false }
+}
+
+pub fn DecodeSelect.meta_only() -> DecodeSelect {
+    DecodeSelect { want_full: false, want_compact: false, want_meta: true, want_search_text: true }
+}
+
+pub struct ToolArg {
+    pub key: str,
+    pub raw_json: str,
+    pub spans: Vec<tlog.pool.JsonStrSpan> = [],
+    pub spans_scanned: bool = false,
+}
+
+pub struct ToolCall {
+    pub name: str,
+    pub args: Vec<ToolArg>,
+}
+
+pub struct RecordMeta {
+    pub step_index: u32 = 0,
+    pub has_step_index: bool = false,
+    pub source: str = "",
+    pub rec_type: str = "",
+    pub tool_names: Vec<str> = [],
+    pub search_text: str = "",
+}
+
+pub struct DecodedPair {
+    pub full_line: Option<Vec<u8>> = .None,
+    pub compact_line: Option<Vec<u8>> = .None,
+    pub meta: RecordMeta = RecordMeta {},
+}
+
+pub struct ParsedField {
+    pub tag: u8,
+    pub u_val: u64 = 0,
+    pub i_val: i64 = 0,
+    pub s_val: str = "",
+    pub extra_key: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub str_list: Vec<str> = [],
+}
+
+pub struct ParsedFullRecord {
+    pub full_ok: bool = false,
+    pub fields: Vec<ParsedField> = [],
+    pub raw_spans: Vec<tlog.pool.JsonStrSpan> = [],
+    pub line_idx: u64 = 0,
+}
+
+priv const TAG_STEP_INDEX: u8 = 0
+priv const TAG_SOURCE: u8 = 1
+priv const TAG_TYPE: u8 = 2
+priv const TAG_STATUS: u8 = 3
+priv const TAG_EXIT_CODE: u8 = 4
+priv const TAG_ERROR: u8 = 5
+priv const TAG_ERROR_CODE: u8 = 6
+priv const TAG_CREATED_AT: u8 = 7
+priv const TAG_MODEL: u8 = 8
+priv const TAG_INPUT_TOKENS: u8 = 9
+priv const TAG_CACHE_READ_TOKENS: u8 = 10
+priv const TAG_OUTPUT_TOKENS: u8 = 11
+priv const TAG_RESPONSE_ID: u8 = 12
+priv const TAG_CONTENT: u8 = 13
+priv const TAG_THINKING: u8 = 14
+priv const TAG_TOOL_CALLS: u8 = 15
+priv const TAG_MEDIA: u8 = 16
+priv const TAG_TRUNCATED_FIELDS: u8 = 17
+priv const TAG_UNKNOWN: u8 = 18
+priv const TAG_CREATED_AT_EPOCH: u8 = 19
+
+priv const COMPACT_NONE: u8 = 0
+priv const COMPACT_SAME: u8 = 1
+priv const COMPACT_PROJECTED: u8 = 2
+priv const COMPACT_RAW_FALLBACK: u8 = 3
+
+priv const FLAG_FULL_RAW: u8 = 1
+priv const FLAG_NO_FULL: u8 = 8
+priv const FLAG_USES_POOL: u8 = 16
+priv const FLAG_RECORD_V3: u8 = 32
+
+priv const STR_MODE_RAW: u8 = 0
+priv const STR_MODE_POOLED: u8 = 1
+priv const ARG_MODE_RAW: u8 = 0
+priv const ARG_MODE_SINGLE_POOLED: u8 = 1
+priv const ARG_MODE_SPANS_POOLED: u8 = 2
+
+@derive(Copy, Eq, Show)
+priv struct ToolArgProj {
+    mode: u8,
+    head_len: u64 = 0,
+    omit_bytes: u64 = 0,
+}
+
+priv struct CompactProj {
+    omit_response_id: bool = false,
+    has_content_trunc: bool = false,
+    content_head: u64 = 0,
+    content_tail: u64 = 0,
+    content_omit: u64 = 0,
+    has_thinking_trunc: bool = false,
+    thinking_head: u64 = 0,
+    thinking_tail: u64 = 0,
+    thinking_omit: u64 = 0,
+    has_tool_proj: bool = false,
+    tool_projs: Vec<Vec<ToolArgProj>> = [],
+    has_truncated_fields: bool = false,
+    truncated_fields: Vec<str> = [],
+}
+
+pub fn push_varint(mut out: std.bytes.Bytes, v: u64) {
+    let cur = v
+    loop {
+        let byte = (cur & 127u64).to_u8()
+        let next = cur >> 7u64
+        if next == 0u64 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 128u8)
+        cur = next
+    }
+}
+
+pub fn read_varint(mut r: std.bytes.Reader) -> u64 fails { RecordError } {
+    let res: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let .Some(b) = r.u8() else { fail RecordError.Corrupt }
+        if shift >= 64u64 {
+            fail RecordError.Corrupt
+        }
+        res = res | ((b & 127u8).to_u64() << shift)
+        if (b & 128u8) == 0u8 {
+            break
+        }
+        shift += 7u64
+    }
+    res
+}
+
+@overflow(wrap)
+priv fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1i64) ^ (v >> 63i64)).to_u64()
+}
+
+@overflow(wrap)
+priv fn zigzag_decode(v: u64) -> i64 {
+    ((v >> 1u64) ^ (0u64 - (v & 1u64))).to_i64()
+}
+
+pub fn push_str_len(mut out: std.bytes.Bytes, s: str) {
+    push_varint(mut out, s.len())
+    out.push_str(s)
+}
+
+pub fn read_str_len(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let n = read_varint(mut r)?
+    let .Some(bs) = r.take(n) else { fail RecordError.Corrupt }
+    std.text.from_utf8_slice(bs) catch { _ => fail RecordError.Corrupt }
+}
+
+pub fn push_bytes_len(mut out: std.bytes.Bytes, bs: [u8]) {
+    push_varint(mut out, bs.len())
+    out.push_bytes(bs)
+}
+
+pub fn read_bytes_len(mut r: std.bytes.Reader) -> [u8] from { r } fails { RecordError } {
+    let n = read_varint(mut r)?
+    let .Some(bs) = r.take(n) else { fail RecordError.Corrupt }
+    bs
+}
+
+priv fn parse_2digits(s: str, off: u64) -> Option<u64> {
+    let a = s.byte(off)
+    let b = s.byte(off + 1u64)
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 {
+        return .None
+    }
+    .Some(((a - 48u8).to_u64()) * 10u64 + (b - 48u8).to_u64())
+}
+
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4u64 == 0u64 && y % 100u64 != 0u64) || (y % 400u64 == 0u64)
+}
+
+priv fn days_in_month(y: u64, m: u64) -> u64 {
+    if m == 2u64 { return if is_leap_year(y) { 29u64 } else { 28u64 } }
+    if m == 4u64 || m == 6u64 || m == 9u64 || m == 11u64 { return 30u64 }
+    31u64
+}
+
+// Strict 20-byte UTC timestamp YYYY-MM-DDTHH:MM:SSZ -> seconds since 2000-01-01T00:00:00Z.
+priv fn try_parse_iso_utc_secs(s: str) -> Option<u64> {
+    if s.len() != 20u64 {
+        return .None
+    }
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 || s.byte(10u64) != 84u8 || s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 || s.byte(19u64) != 90u8 {
+        return .None
+    }
+    let .Some(yh) = parse_2digits(s, 0u64) else { return .None }
+    let .Some(yl) = parse_2digits(s, 2u64) else { return .None }
+    let year = yh * 100u64 + yl
+    if year < 2000u64 || year > 2099u64 { return .None }
+    let .Some(month) = parse_2digits(s, 5u64) else { return .None }
+    if month < 1u64 || month > 12u64 { return .None }
+    let .Some(day) = parse_2digits(s, 8u64) else { return .None }
+    if day < 1u64 || day > days_in_month(year, month) { return .None }
+    let .Some(hour) = parse_2digits(s, 11u64) else { return .None }
+    if hour > 23u64 { return .None }
+    let .Some(minute) = parse_2digits(s, 14u64) else { return .None }
+    if minute > 59u64 { return .None }
+    let .Some(sec) = parse_2digits(s, 17u64) else { return .None }
+    if sec > 59u64 { return .None }
+    let days: u64 = 0u64
+    for y in 2000u64..year {
+        days += if is_leap_year(y) { 366u64 } else { 365u64 }
+    }
+    for m in 1u64..month {
+        days += days_in_month(year, m)
+    }
+    days += day - 1u64
+    .Some(days * 86_400u64 + hour * 3_600u64 + minute * 60u64 + sec)
+}
+
+priv fn push_2digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + v / 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn format_iso_utc_secs(secs: u64) -> str fails { RecordError } {
+    let days = secs / 86_400u64
+    let rem = secs % 86_400u64
+    let hour = rem / 3_600u64
+    rem = rem % 3_600u64
+    let minute = rem / 60u64
+    let sec = rem % 60u64
+    let year: u64 = 2000u64
+    loop {
+        let dy = if is_leap_year(year) { 366u64 } else { 365u64 }
+        if days < dy {
+            break
+        }
+        days -= dy
+        year += 1u64
+        if year > 2099u64 {
+            fail RecordError.Corrupt
+        }
+    }
+    let month: u64 = 1u64
+    loop {
+        let dm = days_in_month(year, month)
+        if days < dm {
+            break
+        }
+        days -= dm
+        month += 1u64
+    }
+    let day = days + 1u64
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    push_2digits(mut out, year / 100u64)
+    push_2digits(mut out, year % 100u64)
+    out.push_byte(45u8)
+    push_2digits(mut out, month)
+    out.push_byte(45u8)
+    push_2digits(mut out, day)
+    out.push_byte(84u8)
+    push_2digits(mut out, hour)
+    out.push_byte(58u8)
+    push_2digits(mut out, minute)
+    out.push_byte(58u8)
+    push_2digits(mut out, sec)
+    out.push_byte(90u8)
+    out.into_str() catch { std.Malformed { .. } => fail RecordError.Corrupt }
+}
+
+priv fn push_interned_source(mut out: std.bytes.Bytes, s: str) {
+    if s == "USER_EXPLICIT" { out.push_byte(0u8) }
+    else if s == "SYSTEM_SDK" { out.push_byte(1u8) }
+    else if s == "MODEL" { out.push_byte(2u8) }
+    else {
+        out.push_byte(255u8)
+        push_str_len(mut out, s)
+    }
+}
+
+priv fn read_interned_source(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+    if tag == 0u8 { return "USER_EXPLICIT" }
+    if tag == 1u8 { return "SYSTEM_SDK" }
+    if tag == 2u8 { return "MODEL" }
+    if tag == 255u8 { return read_str_len(mut r)? }
+    fail RecordError.Corrupt
+}
+
+priv fn push_interned_type(mut out: std.bytes.Bytes, s: str) {
+    if s == "USER_INPUT" { out.push_byte(0u8) }
+    else if s == "SYSTEM_MESSAGE" { out.push_byte(1u8) }
+    else if s == "PLANNER_RESPONSE" { out.push_byte(2u8) }
+    else if s == "GENERIC" { out.push_byte(3u8) }
+    else if s == "CHECKPOINT" { out.push_byte(4u8) }
+    else if s == "ERROR_MESSAGE" { out.push_byte(5u8) }
+    else {
+        out.push_byte(255u8)
+        push_str_len(mut out, s)
+    }
+}
+
+priv fn read_interned_type(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+    if tag == 0u8 { return "USER_INPUT" }
+    if tag == 1u8 { return "SYSTEM_MESSAGE" }
+    if tag == 2u8 { return "PLANNER_RESPONSE" }
+    if tag == 3u8 { return "GENERIC" }
+    if tag == 4u8 { return "CHECKPOINT" }
+    if tag == 5u8 { return "ERROR_MESSAGE" }
+    if tag == 255u8 { return read_str_len(mut r)? }
+    fail RecordError.Corrupt
+}
+
+priv fn push_interned_status(mut out: std.bytes.Bytes, s: str) {
+    if s == "DONE" { out.push_byte(0u8) }
+    else if s == "ERROR" { out.push_byte(1u8) }
+    else if s == "RUNNING" { out.push_byte(2u8) }
+    else if s == "CANCELLED" { out.push_byte(3u8) }
+    else {
+        out.push_byte(255u8)
+        push_str_len(mut out, s)
+    }
+}
+
+priv fn read_interned_status(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+    if tag == 0u8 { return "DONE" }
+    if tag == 1u8 { return "ERROR" }
+    if tag == 2u8 { return "RUNNING" }
+    if tag == 3u8 { return "CANCELLED" }
+    if tag == 255u8 { return read_str_len(mut r)? }
+    fail RecordError.Corrupt
+}
+
+priv fn push_interned_model(mut out: std.bytes.Bytes, s: str) {
+    if s == "gemini-4-carbon-high" { out.push_byte(0u8) }
+    else if s == "gemini-4-neon-high" { out.push_byte(1u8) }
+    else if s == "gemini-4-helium-high" { out.push_byte(2u8) }
+    else if s == "gemini-4-hydrogen-high" { out.push_byte(3u8) }
+    else if s == "gemini-helium-high" { out.push_byte(4u8) }
+    else if s == "gemini-neon-high" { out.push_byte(5u8) }
+    else if s == "gemini-carbon-high" { out.push_byte(6u8) }
+    else if s == "gemini-hydrogen-high" { out.push_byte(7u8) }
+    else {
+        out.push_byte(255u8)
+        push_str_len(mut out, s)
+    }
+}
+
+priv fn read_interned_model(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+    if tag == 0u8 { return "gemini-4-carbon-high" }
+    if tag == 1u8 { return "gemini-4-neon-high" }
+    if tag == 2u8 { return "gemini-4-helium-high" }
+    if tag == 3u8 { return "gemini-4-hydrogen-high" }
+    if tag == 4u8 { return "gemini-helium-high" }
+    if tag == 5u8 { return "gemini-neon-high" }
+    if tag == 6u8 { return "gemini-carbon-high" }
+    if tag == 7u8 { return "gemini-hydrogen-high" }
+    if tag == 255u8 { return read_str_len(mut r)? }
+    fail RecordError.Corrupt
+}
+
+priv fn push_interned_tool_name(mut out: std.bytes.Bytes, s: str) {
+    if s == "run_command" { out.push_byte(0u8) }
+    else if s == "read_file" { out.push_byte(1u8) }
+    else if s == "edit_file" { out.push_byte(2u8) }
+    else if s == "write_file" { out.push_byte(3u8) }
+    else if s == "update_focus" { out.push_byte(4u8) }
+    else if s == "update_steps" { out.push_byte(5u8) }
+    else if s == "manage_task" { out.push_byte(6u8) }
+    else if s == "search_web" { out.push_byte(7u8) }
+    else if s == "invoke_subagent" { out.push_byte(8u8) }
+    else if s == "send_message" { out.push_byte(9u8) }
+    else if s == "enter_plan_mode" { out.push_byte(10u8) }
+    else if s == "exit_plan_mode" { out.push_byte(11u8) }
+    else if s == "call_mcp_tool" { out.push_byte(12u8) }
+    else {
+        out.push_byte(255u8)
+        push_str_len(mut out, s)
+    }
+}
+
+priv fn read_interned_tool_name(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+    if tag == 0u8 { return "run_command" }
+    if tag == 1u8 { return "read_file" }
+    if tag == 2u8 { return "edit_file" }
+    if tag == 3u8 { return "write_file" }
+    if tag == 4u8 { return "update_focus" }
+    if tag == 5u8 { return "update_steps" }
+    if tag == 6u8 { return "manage_task" }
+    if tag == 7u8 { return "search_web" }
+    if tag == 8u8 { return "invoke_subagent" }
+    if tag == 9u8 { return "send_message" }
+    if tag == 10u8 { return "enter_plan_mode" }
+    if tag == 11u8 { return "exit_plan_mode" }
+    if tag == 12u8 { return "call_mcp_tool" }
+    if tag == 255u8 { return read_str_len(mut r)? }
+    fail RecordError.Corrupt
+}
+
+priv fn push_interned_arg_key(mut out: std.bytes.Bytes, s: str) {
+    if s == "Path" { out.push_byte(0u8) }
+    else if s == "CommandLine" { out.push_byte(1u8) }
+    else if s == "WaitMsBeforeAsync" { out.push_byte(2u8) }
+    else if s == "toolSummary" { out.push_byte(3u8) }
+    else if s == "Target" { out.push_byte(4u8) }
+    else if s == "Replacement" { out.push_byte(5u8) }
+    else if s == "Edits" { out.push_byte(6u8) }
+    else if s == "Content" { out.push_byte(7u8) }
+    else if s == "Overwrite" { out.push_byte(8u8) }
+    else if s == "StartLine" { out.push_byte(9u8) }
+    else if s == "EndLine" { out.push_byte(10u8) }
+    else if s == "focus" { out.push_byte(11u8) }
+    else if s == "steps" { out.push_byte(12u8) }
+    else if s == "NotificationTimeoutSeconds" { out.push_byte(13u8) }
+    else if s == "Action" { out.push_byte(14u8) }
+    else if s == "TaskId" { out.push_byte(15u8) }
+    else if s == "Prompt" { out.push_byte(16u8) }
+    else if s == "Message" { out.push_byte(17u8) }
+    else if s == "Recipient" { out.push_byte(18u8) }
+    else if s == "reason" { out.push_byte(19u8) }
+    else if s == "plan" { out.push_byte(20u8) }
+    else if s == "query" { out.push_byte(21u8) }
+    else {
+        out.push_byte(255u8)
+        push_str_len(mut out, s)
+    }
+}
+
+priv fn read_interned_arg_key(mut r: std.bytes.Reader) -> str fails { RecordError } {
+    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+    if tag == 0u8 { return "Path" }
+    if tag == 1u8 { return "CommandLine" }
+    if tag == 2u8 { return "WaitMsBeforeAsync" }
+    if tag == 3u8 { return "toolSummary" }
+    if tag == 4u8 { return "Target" }
+    if tag == 5u8 { return "Replacement" }
+    if tag == 6u8 { return "Edits" }
+    if tag == 7u8 { return "Content" }
+    if tag == 8u8 { return "Overwrite" }
+    if tag == 9u8 { return "StartLine" }
+    if tag == 10u8 { return "EndLine" }
+    if tag == 11u8 { return "focus" }
+    if tag == 12u8 { return "steps" }
+    if tag == 13u8 { return "NotificationTimeoutSeconds" }
+    if tag == 14u8 { return "Action" }
+    if tag == 15u8 { return "TaskId" }
+    if tag == 16u8 { return "Prompt" }
+    if tag == 17u8 { return "Message" }
+    if tag == 18u8 { return "Recipient" }
+    if tag == 19u8 { return "reason" }
+    if tag == 20u8 { return "plan" }
+    if tag == 21u8 { return "query" }
+    if tag == 255u8 { return read_str_len(mut r)? }
+    fail RecordError.Corrupt
+}
+
+priv fn parse_tool_calls(mut p: std.json.Pull) -> Vec<ToolCall> fails { RecordError } {
+    p.enter_array() catch { _ => fail RecordError.JsonBad }
+    let calls: Vec<ToolCall> = []
+    while (p.next_elem_kind() catch { _ => fail RecordError.JsonBad }) is .Some(_) {
+        p.enter_object() catch { _ => fail RecordError.JsonBad }
+        let has_name = false
+        let has_args = false
+        let name = ""
+        let args: Vec<ToolArg> = []
+        let order_ok = true
+        while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(tk) {
+            let ks = std.json.key_str(tk) catch { _ => fail RecordError.JsonBad }
+            if ks == "name" && !has_name && !has_args {
+                name = p.read_str() catch { _ => fail RecordError.JsonBad }
+                has_name = true
+            } else if ks == "args" && has_name && !has_args {
+                p.enter_object() catch { _ => fail RecordError.JsonBad }
+                while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(ak) {
+                    let aks = std.json.key_str(ak) catch { _ => fail RecordError.JsonBad }
+                    let raw = p.read_raw() catch { _ => fail RecordError.JsonBad }
+                    let rstr = std.text.from_utf8_slice(raw) catch { _ => fail RecordError.JsonBad }
+                    args.push(ToolArg { key: aks, raw_json: rstr })
+                }
+                has_args = true
+            } else {
+                order_ok = false
+                p.skip_value() catch { _ => fail RecordError.JsonBad }
+            }
+        }
+        if !order_ok || !has_name || !has_args {
+            fail RecordError.Unsupported
+        }
+        calls.push(ToolCall { name: name, args: args })
+    }
+    calls
+}
+
+priv fn parse_str_list(mut p: std.json.Pull) -> Vec<str> fails { RecordError } {
+    p.enter_array() catch { _ => fail RecordError.JsonBad }
+    let items: Vec<str> = []
+    while (p.next_elem_kind() catch { _ => fail RecordError.JsonBad }) is .Some(_) {
+        let s = p.read_str() catch { _ => fail RecordError.JsonBad }
+        items.push(s)
+    }
+    items
+}
+
+priv fn parse_json_fields(line: [u8]) -> Vec<ParsedField> fails { RecordError } {
+    let p = std.json.Pull.new(line)
+    p.enter_object() catch { _ => fail RecordError.JsonBad }
+    let fields: Vec<ParsedField> = []
+    while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(kraw) {
+        let k = std.json.key_str(kraw) catch { _ => fail RecordError.JsonBad }
+        if k == "step_index" {
+            let v = p.read_u64() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_STEP_INDEX, u_val: v })
+        } else if k == "source" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_SOURCE, s_val: v })
+        } else if k == "type" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_TYPE, s_val: v })
+        } else if k == "status" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_STATUS, s_val: v })
+        } else if k == "exit_code" {
+            let v = p.read_i64() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_EXIT_CODE, i_val: v })
+        } else if k == "error" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_ERROR, s_val: v })
+        } else if k == "error_code" {
+            let raw = p.read_raw() catch { _ => fail RecordError.JsonBad }
+            let rs = std.text.from_utf8_slice(raw) catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_ERROR_CODE, s_val: rs })
+        } else if k == "created_at" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_CREATED_AT, s_val: v })
+        } else if k == "model" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_MODEL, s_val: v })
+        } else if k == "input_tokens" {
+            let v = p.read_u64() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_INPUT_TOKENS, u_val: v })
+        } else if k == "cache_read_tokens" {
+            let v = p.read_u64() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_CACHE_READ_TOKENS, u_val: v })
+        } else if k == "output_tokens" {
+            let v = p.read_u64() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_OUTPUT_TOKENS, u_val: v })
+        } else if k == "response_id" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_RESPONSE_ID, s_val: v })
+        } else if k == "content" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_CONTENT, s_val: v })
+        } else if k == "thinking" {
+            let v = p.read_str() catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_THINKING, s_val: v })
+        } else if k == "tool_calls" {
+            let tc = parse_tool_calls(mut p)?
+            fields.push(ParsedField { tag: TAG_TOOL_CALLS, tool_calls: tc })
+        } else if k == "media" {
+            let raw = p.read_raw() catch { _ => fail RecordError.JsonBad }
+            let rs = std.text.from_utf8_slice(raw) catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_MEDIA, s_val: rs })
+        } else if k == "truncated_fields" {
+            let sl = parse_str_list(mut p)?
+            fields.push(ParsedField { tag: TAG_TRUNCATED_FIELDS, str_list: sl })
+        } else {
+            let raw = p.read_raw() catch { _ => fail RecordError.JsonBad }
+            let rs = std.text.from_utf8_slice(raw) catch { _ => fail RecordError.JsonBad }
+            fields.push(ParsedField { tag: TAG_UNKNOWN, extra_key: k, s_val: rs })
+        }
+    }
+    if !p.at_end() {
+        fail RecordError.JsonBad
+    }
+    fields
+}
+
+priv fn find_content_trunc(full_s: str, comp_s: str) -> Option<(u64, u64, u64)> {
+    let .Some(mid) = (try { .Some(comp_s.find("\n<truncated ")?) } catch { NotFound => .None }) else {
+        return .None
+    }
+    if mid > full_s.len() {
+        return .None
+    }
+    if !full_s.is_char_boundary(mid) {
+        return .None
+    }
+    if full_s[0..mid] != comp_s[0..mid] {
+        return .None
+    }
+    let after_prefix = mid + 12
+    let .Some(end_tok) = (try { .Some(comp_s.find_from(" bytes>\n", after_prefix)?) } catch { NotFound => .None }) else {
+        return .None
+    }
+    let omit = std.num.parse_u64(comp_s[after_prefix..end_tok]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let tail_start = end_tok + 8
+    let tail_len = comp_s.len() - tail_start
+    if tail_len > full_s.len() - mid {
+        return .None
+    }
+    let full_tail_start = full_s.len() - tail_len
+    if !full_s.is_char_boundary(full_tail_start) {
+        return .None
+    }
+    if full_s[full_tail_start..full_s.len()] != comp_s[tail_start..comp_s.len()] {
+        return .None
+    }
+    .Some((mid, tail_len, omit))
+}
+
+priv fn find_tool_arg_proj(full_raw: str, comp_raw: str) -> Option<ToolArgProj> {
+    if full_raw == comp_raw {
+        return .Some(ToolArgProj { mode: 0u8 })
+    }
+    let p = std.json.Pull.new(comp_raw)
+    let comp_s = p.read_str() catch { std.json.Bad { .. } => return .None }
+    if !p.at_end() {
+        return .None
+    }
+    if comp_s == full_raw {
+        return .Some(ToolArgProj { mode: 1u8 })
+    }
+    let .Some(mid) = (try { .Some(comp_s.find("\n<truncated ")?) } catch { NotFound => .None }) else {
+        return .None
+    }
+    if mid > full_raw.len() || !full_raw.is_char_boundary(mid) {
+        return .None
+    }
+    if full_raw[0..mid] != comp_s[0..mid] {
+        return .None
+    }
+    let after_prefix = mid + 12
+    if !comp_s.ends_with(" bytes>") || comp_s.len() < after_prefix + 7 {
+        return .None
+    }
+    let num_end = comp_s.len() - 7
+    let omit = std.num.parse_u64(comp_s[after_prefix..num_end]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(ToolArgProj { mode: 2u8, head_len: mid, omit_bytes: omit })
+}
+
+priv fn compute_compact_proj(full_fs: Vec<ParsedField>, comp_fs: Vec<ParsedField>) -> Option<CompactProj> {
+    let proj = CompactProj {}
+    let fi: u64 = 0
+    let ci: u64 = 0
+    while fi < full_fs.len() {
+        let f = full_fs[fi]
+        if f.tag == TAG_RESPONSE_ID {
+            let match_c = if ci < comp_fs.len() {
+                let c = comp_fs[ci]
+                c.tag == TAG_RESPONSE_ID && c.s_val == f.s_val
+            } else {
+                false
+            }
+            if !match_c {
+                proj.omit_response_id = true
+                fi += 1
+                continue
+            }
+        }
+        if ci >= comp_fs.len() {
+            return .None
+        }
+        let c = comp_fs[ci]
+        if f.tag != c.tag {
+            return .None
+        }
+        if f.tag == TAG_CONTENT {
+            if f.s_val != c.s_val {
+                let .Some((h, t, o)) = find_content_trunc(f.s_val, c.s_val) else { return .None }
+                proj.has_content_trunc = true
+                proj.content_head = h
+                proj.content_tail = t
+                proj.content_omit = o
+            }
+        } else if f.tag == TAG_THINKING {
+            if f.s_val != c.s_val {
+                let .Some((h, t, o)) = find_content_trunc(f.s_val, c.s_val) else { return .None }
+                proj.has_thinking_trunc = true
+                proj.thinking_head = h
+                proj.thinking_tail = t
+                proj.thinking_omit = o
+            }
+        } else if f.tag == TAG_TOOL_CALLS {
+            if f.tool_calls.len() != c.tool_calls.len() {
+                return .None
+            }
+            let all_raw = true
+            let call_projs: Vec<Vec<ToolArgProj>> = []
+            for idx in 0..f.tool_calls.len() {
+                let fc = f.tool_calls[idx]
+                let cc = c.tool_calls[idx]
+                if fc.name != cc.name || fc.args.len() != cc.args.len() {
+                    return .None
+                }
+                let arg_projs: Vec<ToolArgProj> = []
+                for j in 0..fc.args.len() {
+                    let fa = fc.args[j]
+                    let ca = cc.args[j]
+                    if fa.key != ca.key {
+                        return .None
+                    }
+                    let .Some(ap) = find_tool_arg_proj(fa.raw_json, ca.raw_json) else { return .None }
+                    if ap.mode != 0u8 {
+                        all_raw = false
+                    }
+                    arg_projs.push(ap)
+                }
+                call_projs.push(arg_projs)
+            }
+            if !all_raw {
+                proj.has_tool_proj = true
+                proj.tool_projs = call_projs
+            }
+        } else if f.tag == TAG_TRUNCATED_FIELDS {
+            if f.str_list != c.str_list {
+                return .None
+            }
+        } else {
+            if f.u_val != c.u_val || f.i_val != c.i_val || f.s_val != c.s_val || f.extra_key != c.extra_key {
+                return .None
+            }
+        }
+        fi += 1
+        ci += 1
+    }
+    if ci < comp_fs.len() {
+        let last = comp_fs[ci]
+        if last.tag == TAG_TRUNCATED_FIELDS && ci + 1 == comp_fs.len() {
+            proj.has_truncated_fields = true
+            for s in last.str_list {
+                proj.truncated_fields.push(s.clone())
+            }
+            ci += 1
+        } else {
+            return .None
+        }
+    }
+    .Some(proj)
+}
+
+priv fn apply_content_trunc(s: str, head: u64, tail: u64, omit: u64) -> str fails { RecordError } {
+    if head > s.len() || tail > s.len() - head {
+        fail RecordError.Corrupt
+    }
+    let tail_start = s.len() - tail
+    if !s.is_char_boundary(head) || !s.is_char_boundary(tail_start) {
+        fail RecordError.Corrupt
+    }
+    let out = std.bytes.Bytes.with_capacity(head + tail + 32)
+    out.push_str(s[0..head])
+    out.push_str("\n<truncated ")
+    out.push_u64(omit)
+    out.push_str(" bytes>\n")
+    out.push_str(s[tail_start..s.len()])
+    out.into_str() catch { std.Malformed { .. } => fail RecordError.Corrupt }
+}
+
+priv fn apply_tool_arg_trunc(raw_json: str, ap: ToolArgProj) -> str fails { RecordError } {
+    if ap.mode == 1u8 {
+        return raw_json.clone()
+    }
+    if ap.mode != 2u8 || ap.head_len > raw_json.len() || !raw_json.is_char_boundary(ap.head_len) {
+        fail RecordError.Corrupt
+    }
+    let out = std.bytes.Bytes.with_capacity(ap.head_len + 32)
+    out.push_str(raw_json[0..ap.head_len])
+    out.push_str("\n<truncated ")
+    out.push_u64(ap.omit_bytes)
+    out.push_str(" bytes>")
+    out.into_str() catch { std.Malformed { .. } => fail RecordError.Corrupt }
+}
+
+priv fn render_fields_json(fields: Vec<ParsedField>, proj: Option<CompactProj>) -> Vec<u8> fails { RecordError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for f in fields {
+        if proj is .Some(p) {
+            if f.tag == TAG_RESPONSE_ID && p.omit_response_id {
+                continue
+            }
+        }
+        if f.tag == TAG_STEP_INDEX { w.field_u64("step_index", f.u_val) }
+        else if f.tag == TAG_SOURCE { w.field_str("source", f.s_val) }
+        else if f.tag == TAG_TYPE { w.field_str("type", f.s_val) }
+        else if f.tag == TAG_STATUS { w.field_str("status", f.s_val) }
+        else if f.tag == TAG_EXIT_CODE { w.field_i64("exit_code", f.i_val) }
+        else if f.tag == TAG_ERROR { w.field_str("error", f.s_val) }
+        else if f.tag == TAG_ERROR_CODE { w.field_raw("error_code", f.s_val) catch { _ => fail RecordError.JsonBad } }
+        else if f.tag == TAG_CREATED_AT { w.field_str("created_at", f.s_val) }
+        else if f.tag == TAG_MODEL { w.field_str("model", f.s_val) }
+        else if f.tag == TAG_INPUT_TOKENS { w.field_u64("input_tokens", f.u_val) }
+        else if f.tag == TAG_CACHE_READ_TOKENS { w.field_u64("cache_read_tokens", f.u_val) }
+        else if f.tag == TAG_OUTPUT_TOKENS { w.field_u64("output_tokens", f.u_val) }
+        else if f.tag == TAG_RESPONSE_ID { w.field_str("response_id", f.s_val) }
+        else if f.tag == TAG_CONTENT {
+            if proj is .Some(p) {
+                if p.has_content_trunc {
+                    w.field_str("content", apply_content_trunc(f.s_val, p.content_head, p.content_tail, p.content_omit)?)
+                    continue
+                }
+            }
+            w.field_str("content", f.s_val)
+        } else if f.tag == TAG_THINKING {
+            if proj is .Some(p) {
+                if p.has_thinking_trunc {
+                    w.field_str("thinking", apply_content_trunc(f.s_val, p.thinking_head, p.thinking_tail, p.thinking_omit)?)
+                    continue
+                }
+            }
+            w.field_str("thinking", f.s_val)
+        } else if f.tag == TAG_TOOL_CALLS {
+            w.key("tool_calls")
+            w.begin_array()
+            for idx in 0..f.tool_calls.len() {
+                let tc = f.tool_calls[idx]
+                w.begin_object()
+                w.field_str("name", tc.name)
+                w.key("args")
+                w.begin_object()
+                for j in 0..tc.args.len() {
+                    let arg = tc.args[j]
+                    let rendered = false
+                    if proj is .Some(p) {
+                        if p.has_tool_proj {
+                            let ap = p.tool_projs[idx][j]
+                            if ap.mode != 0u8 {
+                                w.field_str(arg.key, apply_tool_arg_trunc(arg.raw_json, ap)?)
+                                rendered = true
+                            }
+                        }
+                    }
+                    if !rendered {
+                        w.field_raw(arg.key, arg.raw_json) catch { _ => fail RecordError.JsonBad }
+                    }
+                }
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+        } else if f.tag == TAG_MEDIA {
+            w.field_raw("media", f.s_val) catch { _ => fail RecordError.JsonBad }
+        } else if f.tag == TAG_TRUNCATED_FIELDS {
+            w.key("truncated_fields")
+            w.begin_array()
+            for s in f.str_list {
+                w.str(s)
+            }
+            w.end_array()
+        } else {
+            w.field_raw(f.extra_key, f.s_val) catch { _ => fail RecordError.JsonBad }
+        }
+    }
+    if proj is .Some(p) {
+        if p.has_truncated_fields {
+            w.key("truncated_fields")
+            w.begin_array()
+            for s in p.truncated_fields {
+                w.str(s)
+            }
+            w.end_array()
+        }
+    }
+    w.end_object()
+    w.finish_bytes().into_vec()
+}
+
+priv fn write_structured_fields_plain(fields: Vec<ParsedField>, is_v3: bool, mut out: std.bytes.Bytes) {
+    push_varint(mut out, fields.len())
+    for f in fields {
+        if is_v3 && f.tag == TAG_CREATED_AT {
+            if try_parse_iso_utc_secs(f.s_val) is .Some(ep) {
+                out.push_byte(TAG_CREATED_AT_EPOCH)
+                push_varint(mut out, ep)
+                continue
+            }
+        }
+        out.push_byte(f.tag)
+        if f.tag == TAG_STEP_INDEX || f.tag == TAG_INPUT_TOKENS || f.tag == TAG_CACHE_READ_TOKENS || f.tag == TAG_OUTPUT_TOKENS {
+            push_varint(mut out, f.u_val)
+        } else if f.tag == TAG_EXIT_CODE {
+            push_varint(mut out, zigzag_encode(f.i_val))
+        } else if f.tag == TAG_SOURCE {
+            push_interned_source(mut out, f.s_val)
+        } else if f.tag == TAG_TYPE {
+            push_interned_type(mut out, f.s_val)
+        } else if f.tag == TAG_STATUS {
+            push_interned_status(mut out, f.s_val)
+        } else if f.tag == TAG_MODEL {
+            push_interned_model(mut out, f.s_val)
+        } else if f.tag == TAG_TOOL_CALLS {
+            push_varint(mut out, f.tool_calls.len())
+            for tc in f.tool_calls {
+                if is_v3 { push_interned_tool_name(mut out, tc.name) } else { push_str_len(mut out, tc.name) }
+                push_varint(mut out, tc.args.len())
+                for a in tc.args {
+                    if is_v3 { push_interned_arg_key(mut out, a.key) } else { push_str_len(mut out, a.key) }
+                    push_str_len(mut out, a.raw_json)
+                }
+            }
+        } else if f.tag == TAG_TRUNCATED_FIELDS {
+            push_varint(mut out, f.str_list.len())
+            for s in f.str_list {
+                push_str_len(mut out, s)
+            }
+        } else if f.tag == TAG_UNKNOWN {
+            push_str_len(mut out, f.extra_key)
+            push_str_len(mut out, f.s_val)
+        } else {
+            push_str_len(mut out, f.s_val)
+        }
+    }
+}
+
+priv fn write_pooled_tool_arg(arg: ToolArg, id_map: std.Map<str, u64>, is_v3: bool, mut out: std.bytes.Bytes) -> bool {
+    let raw_json = arg.raw_json
+    if raw_json.len() < tlog.pool.MIN_POOL_STR_LEN + 2u64 || id_map.is_empty() {
+        out.push_byte(ARG_MODE_RAW)
+        push_str_len(mut out, raw_json)
+        return false
+    }
+    let spans = if arg.spans_scanned {
+        arg.spans
+    } else {
+        tlog.pool.scan_verified_json_strings(raw_json)
+    }
+    if spans.is_empty() {
+        out.push_byte(ARG_MODE_RAW)
+        push_str_len(mut out, raw_json)
+        return false
+    }
+    if spans.len() == 1u64 && spans[0].start == 0u64 && spans[0].end == raw_json.len() {
+        let pbuf = std.bytes.Bytes.new()
+        let hit = if is_v3 {
+            tlog.pool.encode_pooled_str_v3(spans[0].unescaped, id_map, mut pbuf)
+        } else {
+            tlog.pool.encode_pooled_str(spans[0].unescaped, id_map, mut pbuf)
+        }
+        if hit && pbuf.len() < raw_json.len() {
+            out.push_byte(ARG_MODE_SINGLE_POOLED)
+            out.push_bytes(pbuf.view_of())
+            return true
+        }
+        out.push_byte(ARG_MODE_RAW)
+        push_str_len(mut out, raw_json)
+        return false
+    }
+    let any_span_pooled = false
+    let buf = std.bytes.Bytes.new()
+    push_varint(mut buf, spans.len())
+    let cursor: u64 = 0u64
+    for sp in spans {
+        push_bytes_len(mut buf, raw_json[cursor..sp.start])
+        let pbuf = std.bytes.Bytes.new()
+        let hit = if is_v3 {
+            tlog.pool.encode_pooled_str_v3(sp.unescaped, id_map, mut pbuf)
+        } else {
+            tlog.pool.encode_pooled_str(sp.unescaped, id_map, mut pbuf)
+        }
+        if hit && pbuf.len() < sp.end - sp.start {
+            any_span_pooled = true
+            buf.push_byte(STR_MODE_POOLED)
+            buf.push_bytes(pbuf.view_of())
+        } else {
+            buf.push_byte(STR_MODE_RAW)
+            push_bytes_len(mut buf, raw_json[sp.start..sp.end])
+        }
+        cursor = sp.end
+    }
+    if any_span_pooled {
+        push_bytes_len(mut buf, raw_json[cursor..raw_json.len()])
+        if buf.len() < raw_json.len() {
+            out.push_byte(ARG_MODE_SPANS_POOLED)
+            out.push_bytes(buf.view_of())
+            return true
+        }
+    }
+    out.push_byte(ARG_MODE_RAW)
+    push_str_len(mut out, raw_json)
+    false
+}
+
+priv fn write_structured_fields_pooled(
+    fields: Vec<ParsedField>,
+    id_map: std.Map<str, u64>,
+    is_v3: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let used_any = false
+    push_varint(mut out, fields.len())
+    for f in fields {
+        if is_v3 && f.tag == TAG_CREATED_AT {
+            if try_parse_iso_utc_secs(f.s_val) is .Some(ep) {
+                out.push_byte(TAG_CREATED_AT_EPOCH)
+                push_varint(mut out, ep)
+                continue
+            }
+        }
+        out.push_byte(f.tag)
+        if f.tag == TAG_STEP_INDEX || f.tag == TAG_INPUT_TOKENS || f.tag == TAG_CACHE_READ_TOKENS || f.tag == TAG_OUTPUT_TOKENS {
+            push_varint(mut out, f.u_val)
+        } else if f.tag == TAG_EXIT_CODE {
+            push_varint(mut out, zigzag_encode(f.i_val))
+        } else if f.tag == TAG_SOURCE {
+            push_interned_source(mut out, f.s_val)
+        } else if f.tag == TAG_TYPE {
+            push_interned_type(mut out, f.s_val)
+        } else if f.tag == TAG_STATUS {
+            push_interned_status(mut out, f.s_val)
+        } else if f.tag == TAG_MODEL {
+            push_interned_model(mut out, f.s_val)
+        } else if f.tag == TAG_CONTENT || f.tag == TAG_THINKING || f.tag == TAG_ERROR {
+            let pbuf = std.bytes.Bytes.new()
+            let hit = if f.s_val.len() >= tlog.pool.MIN_POOL_STR_LEN {
+                if is_v3 {
+                    tlog.pool.encode_pooled_str_v3(f.s_val, id_map, mut pbuf)
+                } else {
+                    tlog.pool.encode_pooled_str(f.s_val, id_map, mut pbuf)
+                }
+            } else {
+                false
+            }
+            if hit && pbuf.len() < f.s_val.len() {
+                used_any = true
+                out.push_byte(STR_MODE_POOLED)
+                out.push_bytes(pbuf.view_of())
+            } else {
+                out.push_byte(STR_MODE_RAW)
+                push_str_len(mut out, f.s_val)
+            }
+        } else if f.tag == TAG_TOOL_CALLS {
+            push_varint(mut out, f.tool_calls.len())
+            for tc in f.tool_calls {
+                if is_v3 { push_interned_tool_name(mut out, tc.name) } else { push_str_len(mut out, tc.name) }
+                push_varint(mut out, tc.args.len())
+                for a in tc.args {
+                    if is_v3 { push_interned_arg_key(mut out, a.key) } else { push_str_len(mut out, a.key) }
+                    if write_pooled_tool_arg(a, id_map, is_v3, mut out) {
+                        used_any = true
+                    }
+                }
+            }
+        } else if f.tag == TAG_TRUNCATED_FIELDS {
+            push_varint(mut out, f.str_list.len())
+            for s in f.str_list {
+                push_str_len(mut out, s)
+            }
+        } else if f.tag == TAG_UNKNOWN {
+            push_str_len(mut out, f.extra_key)
+            push_str_len(mut out, f.s_val)
+        } else {
+            push_str_len(mut out, f.s_val)
+        }
+    }
+    used_any
+}
+
+priv fn read_pooled_tool_arg(mut r: std.bytes.Reader, pool: view tlog.pool.PagedPoolCache, is_v3: bool) -> str fails { RecordError } {
+    let .Some(mode) = r.u8() else { fail RecordError.Corrupt }
+    if mode == ARG_MODE_RAW {
+        return read_str_len(mut r)?
+    }
+    if mode == ARG_MODE_SINGLE_POOLED {
+        let s = if is_v3 {
+            tlog.pool.decode_pooled_str_v3(mut r, pool)?
+        } else {
+            tlog.pool.decode_pooled_str(mut r, pool)?
+        }
+        let w = std.json.Writer.new()
+        w.str(s)
+        return w.finish_bytes().into_str() catch { std.Malformed { .. } => fail RecordError.Corrupt }
+    }
+    if mode == ARG_MODE_SPANS_POOLED {
+        let n_spans = read_varint(mut r)?
+        let out = std.bytes.Bytes.new()
+        for _ in 0u64..n_spans {
+            let prefix = read_bytes_len(mut r)?
+            out.push_bytes(prefix)
+            let .Some(sm) = r.u8() else { fail RecordError.Corrupt }
+            if sm == STR_MODE_POOLED {
+                let s = if is_v3 {
+                    tlog.pool.decode_pooled_str_v3(mut r, pool)?
+                } else {
+                    tlog.pool.decode_pooled_str(mut r, pool)?
+                }
+                let w = std.json.Writer.new()
+                w.str(s)
+                out.push_bytes(w.finish_bytes().view_of())
+            } else if sm == STR_MODE_RAW {
+                let raw_tok = read_bytes_len(mut r)?
+                out.push_bytes(raw_tok)
+            } else {
+                fail RecordError.Corrupt
+            }
+        }
+        let suffix = read_bytes_len(mut r)?
+        out.push_bytes(suffix)
+        return out.into_str() catch { std.Malformed { .. } => fail RecordError.Corrupt }
+    }
+    fail RecordError.Corrupt
+}
+
+priv fn read_structured_fields(mut r: std.bytes.Reader, is_v3: bool) -> Vec<ParsedField> fails { RecordError } {
+    let count = read_varint(mut r)?
+    let fields: Vec<ParsedField> = []
+    for _ in 0..count {
+        let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+        if tag == TAG_CREATED_AT_EPOCH {
+            let ep = read_varint(mut r)?
+            fields.push(ParsedField { tag: TAG_CREATED_AT, s_val: format_iso_utc_secs(ep)? })
+        } else if tag == TAG_STEP_INDEX || tag == TAG_INPUT_TOKENS || tag == TAG_CACHE_READ_TOKENS || tag == TAG_OUTPUT_TOKENS {
+            let v = read_varint(mut r)?
+            fields.push(ParsedField { tag: tag, u_val: v })
+        } else if tag == TAG_EXIT_CODE {
+            let zv = read_varint(mut r)?
+            fields.push(ParsedField { tag: tag, i_val: zigzag_decode(zv) })
+        } else if tag == TAG_SOURCE {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_source(mut r)? })
+        } else if tag == TAG_TYPE {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_type(mut r)? })
+        } else if tag == TAG_STATUS {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_status(mut r)? })
+        } else if tag == TAG_MODEL {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_model(mut r)? })
+        } else if tag == TAG_TOOL_CALLS {
+            let n_calls = read_varint(mut r)?
+            let calls: Vec<ToolCall> = []
+            for _ in 0..n_calls {
+                let name = if is_v3 { read_interned_tool_name(mut r)? } else { read_str_len(mut r)? }
+                let n_args = read_varint(mut r)?
+                let args: Vec<ToolArg> = []
+                for _ in 0..n_args {
+                    let ak = if is_v3 { read_interned_arg_key(mut r)? } else { read_str_len(mut r)? }
+                    let av = read_str_len(mut r)?
+                    args.push(ToolArg { key: ak, raw_json: av })
+                }
+                calls.push(ToolCall { name: name, args: args })
+            }
+            fields.push(ParsedField { tag: tag, tool_calls: calls })
+        } else if tag == TAG_TRUNCATED_FIELDS {
+            let n = read_varint(mut r)?
+            let items: Vec<str> = []
+            for _ in 0..n {
+                items.push(read_str_len(mut r)?)
+            }
+            fields.push(ParsedField { tag: tag, str_list: items })
+        } else if tag == TAG_UNKNOWN {
+            let ek = read_str_len(mut r)?
+            let sv = read_str_len(mut r)?
+            fields.push(ParsedField { tag: tag, extra_key: ek, s_val: sv })
+        } else {
+            let sv = read_str_len(mut r)?
+            fields.push(ParsedField { tag: tag, s_val: sv })
+        }
+    }
+    fields
+}
+
+priv fn read_structured_fields_pooled(
+    mut r: std.bytes.Reader,
+    pool: view tlog.pool.PagedPoolCache,
+    is_v3: bool,
+) -> Vec<ParsedField> fails { RecordError } {
+    let count = read_varint(mut r)?
+    let fields: Vec<ParsedField> = []
+    for _ in 0..count {
+        let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+        if tag == TAG_CREATED_AT_EPOCH {
+            let ep = read_varint(mut r)?
+            fields.push(ParsedField { tag: TAG_CREATED_AT, s_val: format_iso_utc_secs(ep)? })
+        } else if tag == TAG_STEP_INDEX || tag == TAG_INPUT_TOKENS || tag == TAG_CACHE_READ_TOKENS || tag == TAG_OUTPUT_TOKENS {
+            let v = read_varint(mut r)?
+            fields.push(ParsedField { tag: tag, u_val: v })
+        } else if tag == TAG_EXIT_CODE {
+            let zv = read_varint(mut r)?
+            fields.push(ParsedField { tag: tag, i_val: zigzag_decode(zv) })
+        } else if tag == TAG_SOURCE {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_source(mut r)? })
+        } else if tag == TAG_TYPE {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_type(mut r)? })
+        } else if tag == TAG_STATUS {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_status(mut r)? })
+        } else if tag == TAG_MODEL {
+            fields.push(ParsedField { tag: tag, s_val: read_interned_model(mut r)? })
+        } else if tag == TAG_CONTENT || tag == TAG_THINKING || tag == TAG_ERROR {
+            let .Some(sm) = r.u8() else { fail RecordError.Corrupt }
+            let sv = if sm == STR_MODE_POOLED {
+                if is_v3 {
+                    tlog.pool.decode_pooled_str_v3(mut r, pool)?
+                } else {
+                    tlog.pool.decode_pooled_str(mut r, pool)?
+                }
+            } else if sm == STR_MODE_RAW {
+                read_str_len(mut r)?
+            } else {
+                fail RecordError.Corrupt
+            }
+            fields.push(ParsedField { tag: tag, s_val: sv })
+        } else if tag == TAG_TOOL_CALLS {
+            let n_calls = read_varint(mut r)?
+            let calls: Vec<ToolCall> = []
+            for _ in 0..n_calls {
+                let name = if is_v3 { read_interned_tool_name(mut r)? } else { read_str_len(mut r)? }
+                let n_args = read_varint(mut r)?
+                let args: Vec<ToolArg> = []
+                for _ in 0..n_args {
+                    let ak = if is_v3 { read_interned_arg_key(mut r)? } else { read_str_len(mut r)? }
+                    let av = read_pooled_tool_arg(mut r, pool, is_v3)?
+                    args.push(ToolArg { key: ak, raw_json: av })
+                }
+                calls.push(ToolCall { name: name, args: args })
+            }
+            fields.push(ParsedField { tag: tag, tool_calls: calls })
+        } else if tag == TAG_TRUNCATED_FIELDS {
+            let n = read_varint(mut r)?
+            let items: Vec<str> = []
+            for _ in 0..n {
+                items.push(read_str_len(mut r)?)
+            }
+            fields.push(ParsedField { tag: tag, str_list: items })
+        } else if tag == TAG_UNKNOWN {
+            let ek = read_str_len(mut r)?
+            let sv = read_str_len(mut r)?
+            fields.push(ParsedField { tag: tag, extra_key: ek, s_val: sv })
+        } else {
+            let sv = read_str_len(mut r)?
+            fields.push(ParsedField { tag: tag, s_val: sv })
+        }
+    }
+    fields
+}
+
+priv fn write_compact_proj(p: CompactProj, mut out: std.bytes.Bytes) {
+    let pflags: u8 = 0
+    if p.omit_response_id { pflags = pflags | 1u8 }
+    if p.has_content_trunc { pflags = pflags | 2u8 }
+    if p.has_thinking_trunc { pflags = pflags | 4u8 }
+    if p.has_tool_proj { pflags = pflags | 8u8 }
+    if p.has_truncated_fields { pflags = pflags | 16u8 }
+    out.push_byte(pflags)
+    if p.has_content_trunc {
+        push_varint(mut out, p.content_head)
+        push_varint(mut out, p.content_tail)
+        push_varint(mut out, p.content_omit)
+    }
+    if p.has_thinking_trunc {
+        push_varint(mut out, p.thinking_head)
+        push_varint(mut out, p.thinking_tail)
+        push_varint(mut out, p.thinking_omit)
+    }
+    if p.has_tool_proj {
+        push_varint(mut out, p.tool_projs.len())
+        for cp in p.tool_projs {
+            push_varint(mut out, cp.len())
+            for ap in cp {
+                out.push_byte(ap.mode)
+                if ap.mode == 2u8 {
+                    push_varint(mut out, ap.head_len)
+                    push_varint(mut out, ap.omit_bytes)
+                }
+            }
+        }
+    }
+    if p.has_truncated_fields {
+        push_varint(mut out, p.truncated_fields.len())
+        for s in p.truncated_fields {
+            push_str_len(mut out, s)
+        }
+    }
+}
+
+priv fn read_compact_proj(mut r: std.bytes.Reader) -> CompactProj fails { RecordError } {
+    let .Some(pflags) = r.u8() else { fail RecordError.Corrupt }
+    let proj = CompactProj {}
+    proj.omit_response_id = (pflags & 1u8) != 0u8
+    proj.has_content_trunc = (pflags & 2u8) != 0u8
+    proj.has_thinking_trunc = (pflags & 4u8) != 0u8
+    proj.has_tool_proj = (pflags & 8u8) != 0u8
+    proj.has_truncated_fields = (pflags & 16u8) != 0u8
+    if proj.has_content_trunc {
+        proj.content_head = read_varint(mut r)?
+        proj.content_tail = read_varint(mut r)?
+        proj.content_omit = read_varint(mut r)?
+    }
+    if proj.has_thinking_trunc {
+        proj.thinking_head = read_varint(mut r)?
+        proj.thinking_tail = read_varint(mut r)?
+        proj.thinking_omit = read_varint(mut r)?
+    }
+    if proj.has_tool_proj {
+        let nc = read_varint(mut r)?
+        for _ in 0..nc {
+            let na = read_varint(mut r)?
+            let arg_ps: Vec<ToolArgProj> = []
+            for _ in 0..na {
+                let .Some(m) = r.u8() else { fail RecordError.Corrupt }
+                if m == 2u8 {
+                    let hl = read_varint(mut r)?
+                    let ob = read_varint(mut r)?
+                    arg_ps.push(ToolArgProj { mode: m, head_len: hl, omit_bytes: ob })
+                } else {
+                    arg_ps.push(ToolArgProj { mode: m })
+                }
+            }
+            proj.tool_projs.push(arg_ps)
+        }
+    }
+    if proj.has_truncated_fields {
+        let nt = read_varint(mut r)?
+        for _ in 0..nt {
+            proj.truncated_fields.push(read_str_len(mut r)?)
+        }
+    }
+    proj
+}
+
+priv fn meta_from_fields(fields: Vec<ParsedField>, want_search: bool) -> RecordMeta {
+    let m = RecordMeta {}
+    let sb = std.bytes.Bytes.new()
+    for f in fields {
+        if f.tag == TAG_STEP_INDEX {
+            m.step_index = f.u_val.to_u32()
+            m.has_step_index = true
+        } else if f.tag == TAG_SOURCE {
+            m.source = f.s_val.clone()
+        } else if f.tag == TAG_TYPE {
+            m.rec_type = f.s_val.clone()
+        } else if want_search && (f.tag == TAG_CONTENT || f.tag == TAG_THINKING || f.tag == TAG_ERROR) {
+            if !sb.is_empty() { sb.push_byte('\n') }
+            sb.push_str(f.s_val)
+        } else if f.tag == TAG_TOOL_CALLS {
+            for tc in f.tool_calls {
+                m.tool_names.push(tc.name.clone())
+                if want_search {
+                    if !sb.is_empty() { sb.push_byte('\n') }
+                    sb.push_str(tc.name)
+                    for a in tc.args {
+                        sb.push_byte(' ')
+                        sb.push_str(a.key)
+                        sb.push_byte(' ')
+                        sb.push_str(a.raw_json)
+                    }
+                }
+            }
+        }
+    }
+    if want_search {
+        m.search_text = sb.into_str_lossy()
+    }
+    m
+}
+
+priv fn append_search_line(mut sb: std.bytes.Bytes, s: str) {
+    if s.len() == 0u64 {
+        return
+    }
+    if !sb.is_empty() {
+        sb.push_byte('\n')
+    }
+    sb.push_str(s)
+}
+
+priv fn extract_tool_calls_meta(mut p: std.json.Pull, want_search: bool, mut m: RecordMeta, mut sb: std.bytes.Bytes) fails { RecordError } {
+    p.enter_array() catch { _ => fail RecordError.JsonBad }
+    while (p.next_elem_kind() catch { _ => fail RecordError.JsonBad }) is .Some(elem_kind) {
+        if !(elem_kind is .Object) {
+            p.skip_value() catch { _ => fail RecordError.JsonBad }
+            continue
+        }
+        p.enter_object() catch { _ => fail RecordError.JsonBad }
+        let tc_name = ""
+        let args_buf = std.bytes.Bytes.new()
+        while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(tk) {
+            let ks = std.json.key_str(tk) catch { _ => fail RecordError.JsonBad }
+            let fk = p.peek_kind() catch { _ => fail RecordError.JsonBad }
+            if ks == "name" && (fk is .Str) {
+                tc_name = p.read_str() catch { _ => fail RecordError.JsonBad }
+            } else if want_search && ks == "args" && (fk is .Object) {
+                p.enter_object() catch { _ => fail RecordError.JsonBad }
+                while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(ak) {
+                    let aks = std.json.key_str(ak) catch { _ => fail RecordError.JsonBad }
+                    let raw = p.read_raw() catch { _ => fail RecordError.JsonBad }
+                    args_buf.push_byte(' ')
+                    args_buf.push_str(aks)
+                    args_buf.push_byte(' ')
+                    args_buf.push_bytes(raw)
+                }
+            } else if want_search && ks == "args" {
+                let raw = p.read_raw() catch { _ => fail RecordError.JsonBad }
+                args_buf.push_byte(' ')
+                args_buf.push_bytes(raw)
+            } else {
+                p.skip_value() catch { _ => fail RecordError.JsonBad }
+            }
+        }
+        if tc_name.len() > 0u64 {
+            m.tool_names.push(tc_name.clone())
+        }
+        if want_search && (tc_name.len() > 0u64 || !args_buf.is_empty()) {
+            if !sb.is_empty() { sb.push_byte('\n') }
+            sb.push_str(tc_name)
+            sb.push_bytes(args_buf.view_of())
+        }
+    }
+}
+
+priv fn try_skip_json_value(mut p: std.json.Pull) -> bool {
+    p.skip_value() catch { std.json.Bad { .. } => return false }
+    true
+}
+
+priv fn collect_json_strings_bounded(mut p: std.json.Pull, depth: u64, max_bytes: u64, mut sb: std.bytes.Bytes) {
+    if depth > 64u64 || sb.len() >= max_bytes {
+        let _ = try_skip_json_value(mut p)
+        return
+    }
+    let kind_res: Result<std.json.Kind, std.json.Bad> = try { Result.Ok(p.peek_kind()?) } catch { e => Result.Err(e) }
+    let .Ok(kind) = kind_res else { return }
+    match kind {
+        .Str => {
+            let sres: Result<str, std.json.Bad> = try { Result.Ok(p.read_str()?) } catch { e => Result.Err(e) }
+            if sres is .Ok(s) {
+                if !s.is_empty() && !tlog.index.is_high_entropy_blob_str(s) && sb.len() < max_bytes {
+                    let rem = max_bytes - sb.len()
+                    if !sb.is_empty() { sb.push_byte('\n') }
+                    if s.len() <= rem {
+                        sb.push_str(s)
+                    } else {
+                        sb.push_bytes(std.bytes.of_str(s)[0u64..rem])
+                    }
+                }
+            }
+        },
+        .Array => {
+            let er: Result<(), std.json.Bad> = try { p.enter_array()?; Result.Ok(()) } catch { e => Result.Err(e) }
+            if er is .Err(_) { return }
+            while true {
+                let nr: Result<Option<std.json.Kind>, std.json.Bad> = try { Result.Ok(p.next_elem_kind()?) } catch { e => Result.Err(e) }
+                let .Ok(kopt) = nr else { break }
+                if kopt is .None { break }
+                if sb.len() >= max_bytes {
+                    if !try_skip_json_value(mut p) { break }
+                } else {
+                    collect_json_strings_bounded(mut p, depth + 1u64, max_bytes, mut sb)
+                }
+            }
+        },
+        .Object => {
+            let er: Result<(), std.json.Bad> = try { p.enter_object()?; Result.Ok(()) } catch { e => Result.Err(e) }
+            if er is .Err(_) { return }
+            while true {
+                let kr: Result<Option<[u8]>, std.json.Bad> = try { Result.Ok(p.next_field_key()?) } catch { e => Result.Err(e) }
+                let .Ok(kopt) = kr else { break }
+                if kopt is .None { break }
+                if sb.len() >= max_bytes {
+                    if !try_skip_json_value(mut p) { break }
+                } else {
+                    collect_json_strings_bounded(mut p, depth + 1u64, max_bytes, mut sb)
+                }
+            }
+        },
+        _ => {
+            let _ = try_skip_json_value(mut p)
+        },
+    }
+}
+
+priv fn extract_nested_payload_meta(mut p: std.json.Pull, mut m: RecordMeta) fails { RecordError } {
+    p.enter_object() catch { _ => fail RecordError.JsonBad }
+    let p_type = ""
+    let p_name = ""
+    let p_tool_name = ""
+    let has_call_hint = false
+    while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(pkraw) {
+        let pk = std.json.key_str(pkraw) catch { _ => fail RecordError.JsonBad }
+        let pkind = p.peek_kind() catch { _ => fail RecordError.JsonBad }
+        if pk == "role" && (pkind is .Str) {
+            let r = p.read_str() catch { _ => fail RecordError.JsonBad }
+            if m.source.is_empty() {
+                m.source = r
+            }
+        } else if pk == "type" && (pkind is .Str) {
+            p_type = p.read_str() catch { _ => fail RecordError.JsonBad }
+        } else if (pk == "toolName" || pk == "tool_name") && (pkind is .Str) {
+            p_tool_name = p.read_str() catch { _ => fail RecordError.JsonBad }
+        } else if pk == "name" && (pkind is .Str) {
+            p_name = p.read_str() catch { _ => fail RecordError.JsonBad }
+        } else if pk == "call_id" || pk == "callId" || pk == "arguments" || pk == "input" {
+            has_call_hint = true
+            p.skip_value() catch { _ => fail RecordError.JsonBad }
+        } else {
+            p.skip_value() catch { _ => fail RecordError.JsonBad }
+        }
+    }
+    if !p_type.is_empty() && (m.rec_type.is_empty() || m.rec_type == "response_item" || m.rec_type == "event_msg") {
+        m.rec_type = p_type.clone()
+    }
+    if !p_tool_name.is_empty() {
+        m.tool_names.push(p_tool_name)
+    } else if !p_name.is_empty() && (has_call_hint || p_type == "function_call" || p_type == "custom_tool_call" || p_type == "tool_use" || p_type == "tool_call") {
+        m.tool_names.push(p_name)
+    }
+}
+
+priv fn extract_nested_message_meta(mut p: std.json.Pull, mut m: RecordMeta) fails { RecordError } {
+    p.enter_object() catch { _ => fail RecordError.JsonBad }
+    while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(mkraw) {
+        let mk = std.json.key_str(mkraw) catch { _ => fail RecordError.JsonBad }
+        let mkind = p.peek_kind() catch { _ => fail RecordError.JsonBad }
+        if mk == "role" && (mkind is .Str) {
+            let r = p.read_str() catch { _ => fail RecordError.JsonBad }
+            if m.source.is_empty() {
+                m.source = r
+            }
+        } else if mk == "content" && (mkind is .Array) {
+            p.enter_array() catch { _ => fail RecordError.JsonBad }
+            while (p.next_elem_kind() catch { _ => fail RecordError.JsonBad }) is .Some(ek) {
+                if ek is .Object {
+                    p.enter_object() catch { _ => fail RecordError.JsonBad }
+                    let item_type = ""
+                    let item_name = ""
+                    while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(ikraw) {
+                        let ik = std.json.key_str(ikraw) catch { _ => fail RecordError.JsonBad }
+                        let ikind = p.peek_kind() catch { _ => fail RecordError.JsonBad }
+                        if ik == "type" && (ikind is .Str) {
+                            item_type = p.read_str() catch { _ => fail RecordError.JsonBad }
+                        } else if ik == "name" && (ikind is .Str) {
+                            item_name = p.read_str() catch { _ => fail RecordError.JsonBad }
+                        } else {
+                            p.skip_value() catch { _ => fail RecordError.JsonBad }
+                        }
+                    }
+                    if item_type == "tool_use" && !item_name.is_empty() {
+                        m.tool_names.push(item_name)
+                    }
+                } else {
+                    p.skip_value() catch { _ => fail RecordError.JsonBad }
+                }
+            }
+        } else {
+            p.skip_value() catch { _ => fail RecordError.JsonBad }
+        }
+    }
+}
+
+priv fn parse_meta_tolerant(json_line: [u8], want_search: bool) -> RecordMeta fails { RecordError } {
+    let m = RecordMeta {}
+    let sb = std.bytes.Bytes.new()
+    let saw_ag_field = false
+    let p = std.json.Pull.new(json_line)
+    p.enter_object() catch { _ => fail RecordError.JsonBad }
+    while (p.next_field_key() catch { _ => fail RecordError.JsonBad }) is .Some(kraw) {
+        let k = std.json.key_str(kraw) catch { _ => fail RecordError.JsonBad }
+        let kind = p.peek_kind() catch { _ => fail RecordError.JsonBad }
+        if k == "step_index" && (kind is .Number) {
+            let v = p.read_u64() catch { _ => fail RecordError.JsonBad }
+            m.step_index = v.to_u32()
+            m.has_step_index = true
+            saw_ag_field = true
+        } else if k == "source" && (kind is .Str) {
+            m.source = p.read_str() catch { _ => fail RecordError.JsonBad }
+            saw_ag_field = true
+        } else if k == "type" && (kind is .Str) {
+            m.rec_type = p.read_str() catch { _ => fail RecordError.JsonBad }
+        } else if k == "role" && (kind is .Str) {
+            let r = p.read_str() catch { _ => fail RecordError.JsonBad }
+            if m.source.is_empty() {
+                m.source = r
+            }
+        } else if k == "kind" && (kind is .Str) {
+            let kd = p.read_str() catch { _ => fail RecordError.JsonBad }
+            if m.rec_type.is_empty() {
+                m.rec_type = kd
+            }
+        } else if k == "payload" && (kind is .Object) {
+            extract_nested_payload_meta(mut p, mut m)?
+        } else if k == "message" && (kind is .Object) {
+            extract_nested_message_meta(mut p, mut m)?
+        } else if want_search && (k == "content" || k == "thinking" || k == "error") && (kind is .Str) {
+            let s = p.read_str() catch { _ => fail RecordError.JsonBad }
+            append_search_line(mut sb, s)
+            saw_ag_field = true
+        } else if k == "tool_calls" && (kind is .Array) {
+            extract_tool_calls_meta(mut p, want_search, mut m, mut sb)?
+            saw_ag_field = true
+        } else {
+            p.skip_value() catch { _ => fail RecordError.JsonBad }
+        }
+    }
+    if want_search && sb.is_empty() && !saw_ag_field {
+        let gp = std.json.Pull.new(json_line)
+        collect_json_strings_bounded(mut gp, 0u64, 262_144u64, mut sb)
+    }
+    if want_search {
+        m.search_text = sb.into_str_lossy()
+    }
+    m
+}
+
+pub fn extract_meta_from_json(json_line: [u8], want_search: bool) -> RecordMeta {
+    parse_meta_tolerant(json_line, want_search) catch {
+        RecordError.Corrupt | RecordError.JsonBad | RecordError.Unsupported => RecordMeta {},
+    }
+}
+
+priv fn is_antigravity_schema(fs: Vec<ParsedField>) -> bool {
+    for f in fs {
+        if f.tag == TAG_STEP_INDEX || f.tag == TAG_SOURCE || f.tag == TAG_CONTENT || f.tag == TAG_THINKING || f.tag == TAG_TOOL_CALLS {
+            return true
+        }
+    }
+    false
+}
+
+// Single-pass parse + verify + pre-scan tool arg spans for LinePool construction and encoding.
+pub fn parse_full_record_once(raw_f: [u8], line_idx: u64, scan_spans: bool) -> ParsedFullRecord {
+    let parsed: Result<Vec<ParsedField>, RecordError> = try { Result.Ok(parse_json_fields(raw_f)?) } catch { e => Result.Err(e) }
+    if parsed is .Ok(fs) {
+        if is_antigravity_schema(fs) {
+            let re: Result<Vec<u8>, RecordError> = try { Result.Ok(render_fields_json(fs, .None)?) } catch { e => Result.Err(e) }
+            if re is .Ok(got_f) {
+                if std.bytes.eq(got_f, raw_f) {
+                    if scan_spans {
+                        for fi in 0u64..fs.len() {
+                            if fs[fi].tag == TAG_TOOL_CALLS {
+                                for ti in 0u64..fs[fi].tool_calls.len() {
+                                    for ai in 0u64..fs[fi].tool_calls[ti].args.len() {
+                                        let raw_j = fs[fi].tool_calls[ti].args[ai].raw_json
+                                        if raw_j.len() >= tlog.pool.MIN_POOL_STR_LEN + 2u64 {
+                                            fs[fi].tool_calls[ti].args[ai].spans = tlog.pool.scan_verified_json_strings(raw_j)
+                                        }
+                                        fs[fi].tool_calls[ti].args[ai].spans_scanned = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return ParsedFullRecord { full_ok: true, fields: fs, line_idx: line_idx }
+                }
+            }
+        }
+    }
+    let rspans: Vec<tlog.pool.JsonStrSpan> = if scan_spans && raw_f.len() >= tlog.pool.MIN_POOL_STR_LEN + 2u64 {
+        tlog.pool.scan_verified_json_strings(raw_f)
+    } else {
+        []
+    }
+    ParsedFullRecord { full_ok: false, fields: [], raw_spans: rspans, line_idx: line_idx }
+}
+
+pub fn count_pool_lines_from_parsed(rec: ParsedFullRecord, mut pb: tlog.pool.LinePoolBuilder) {
+    if !rec.full_ok {
+        for sp in rec.raw_spans {
+            pb.count_str(sp.unescaped)
+        }
+        return
+    }
+    for f in rec.fields {
+        if f.tag == TAG_CONTENT || f.tag == TAG_THINKING || f.tag == TAG_ERROR {
+            pb.count_str(f.s_val)
+        } else if f.tag == TAG_TOOL_CALLS {
+            for tc in f.tool_calls {
+                for a in tc.args {
+                    for sp in a.spans {
+                        pb.count_str(sp.unescaped)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn assign_pool_lines_from_parsed(rec: ParsedFullRecord, mut pb: tlog.pool.LinePoolBuilder) {
+    if !rec.full_ok {
+        for sp in rec.raw_spans {
+            pb.assign_str(sp.unescaped)
+        }
+        return
+    }
+    for f in rec.fields {
+        if f.tag == TAG_CONTENT || f.tag == TAG_THINKING || f.tag == TAG_ERROR {
+            pb.assign_str(f.s_val)
+        } else if f.tag == TAG_TOOL_CALLS {
+            for tc in f.tool_calls {
+                for a in tc.args {
+                    for sp in a.spans {
+                        pb.assign_str(sp.unescaped)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn encode_record_pair(full_line: Option<[u8]>, compact_line: Option<[u8]>, mut out: std.bytes.Bytes) -> RecordMeta fails { RecordError } {
+    encode_record_pair_opts(full_line, compact_line, .None, .None, false, mut out)?
+}
+
+priv fn write_raw_json_pooled(
+    raw_f: [u8],
+    spans: Vec<tlog.pool.JsonStrSpan>,
+    id_map: std.Map<str, u64>,
+    is_v3: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if spans.is_empty() || id_map.is_empty() {
+        return false
+    }
+    let used_any = false
+    let pbuf = std.bytes.Bytes.new()
+    push_varint(mut out, spans.len())
+    let cursor: u64 = 0u64
+    for sp in spans {
+        push_bytes_len(mut out, raw_f[cursor..sp.start])
+        let tok_len = sp.end - sp.start
+        pbuf.clear()
+        let hit = if is_v3 {
+            tlog.pool.encode_pooled_str_v3(sp.unescaped, id_map, mut pbuf)
+        } else {
+            tlog.pool.encode_pooled_str(sp.unescaped, id_map, mut pbuf)
+        }
+        if hit && pbuf.len() < tok_len {
+            used_any = true
+            out.push_byte(STR_MODE_POOLED)
+            out.push_bytes(pbuf.view_of())
+        } else {
+            out.push_byte(STR_MODE_RAW)
+            push_bytes_len(mut out, raw_f[sp.start..sp.end])
+        }
+        cursor = sp.end
+    }
+    push_bytes_len(mut out, raw_f[cursor..raw_f.len()])
+    used_any
+}
+
+priv fn read_raw_json_pooled(
+    mut r: std.bytes.Reader,
+    pool: view tlog.pool.PagedPoolCache,
+    is_v3: bool,
+) -> Vec<u8> fails { RecordError } {
+    let n_spans = read_varint(mut r)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..n_spans {
+        let prefix = read_bytes_len(mut r)?
+        out.push_bytes(prefix)
+        let .Some(sm) = r.u8() else { fail RecordError.Corrupt }
+        if sm == STR_MODE_POOLED {
+            let s = if is_v3 {
+                tlog.pool.decode_pooled_str_v3(mut r, pool)?
+            } else {
+                tlog.pool.decode_pooled_str(mut r, pool)?
+            }
+            let w = std.json.Writer.new()
+            w.str(s)
+            out.push_bytes(w.finish_bytes().view_of())
+        } else if sm == STR_MODE_RAW {
+            let raw_tok = read_bytes_len(mut r)?
+            out.push_bytes(raw_tok)
+        } else {
+            fail RecordError.Corrupt
+        }
+    }
+    let suffix = read_bytes_len(mut r)?
+    out.push_bytes(suffix)
+    out.into_vec()
+}
+
+priv fn encode_full_record_body(
+    raw_f: [u8],
+    full_ok: bool,
+    full_fs: Vec<ParsedField>,
+    raw_spans: Vec<tlog.pool.JsonStrSpan>,
+    compact_line: Option<[u8]>,
+    pool_map_opt: Option<std.Map<str, u64>>,
+    use_v3: bool,
+    mut out: std.bytes.Bytes,
+) -> RecordMeta {
+    let meta = if full_ok { meta_from_fields(full_fs, true) } else { extract_meta_from_json(raw_f, true) }
+    let comp_mode: u8 = COMPACT_NONE
+    let proj = CompactProj {}
+    let comp_raw: [u8] = b""
+    if compact_line is .Some(raw_c) {
+        comp_raw = raw_c
+        if std.bytes.eq(raw_f, raw_c) {
+            comp_mode = COMPACT_SAME
+        } else if full_ok {
+            let c_parsed: Result<Vec<ParsedField>, RecordError> = try { Result.Ok(parse_json_fields(raw_c)?) } catch { e => Result.Err(e) }
+            if c_parsed is .Ok(cfs) {
+                if compute_compact_proj(full_fs, cfs) is .Some(p) {
+                    let c_re: Result<Vec<u8>, RecordError> = try { Result.Ok(render_fields_json(full_fs, .Some(p.clone()))?) } catch { e => Result.Err(e) }
+                    if c_re is .Ok(got_c) {
+                        if std.bytes.eq(got_c, raw_c) {
+                            comp_mode = COMPACT_PROJECTED
+                            proj = p
+                        }
+                    }
+                }
+            }
+            if comp_mode == COMPACT_NONE {
+                comp_mode = COMPACT_RAW_FALLBACK
+            }
+        } else {
+            comp_mode = COMPACT_RAW_FALLBACK
+        }
+    }
+    let uses_pool = false
+    let plain_body = std.bytes.Bytes.new()
+    let pooled_body = std.bytes.Bytes.new()
+    if full_ok {
+        write_structured_fields_plain(full_fs, use_v3, mut plain_body)
+        if pool_map_opt is .Some(pm) {
+            if !pm.is_empty() {
+                if write_structured_fields_pooled(full_fs, pm, use_v3, mut pooled_body) {
+                    if pooled_body.len() < plain_body.len() {
+                        uses_pool = true
+                    }
+                }
+            }
+        }
+    } else if pool_map_opt is .Some(pm) {
+        if !pm.is_empty() && raw_f.len() >= tlog.pool.MIN_POOL_STR_LEN + 2u64 {
+            let spans_to_use = if !raw_spans.is_empty() { raw_spans } else { tlog.pool.scan_verified_json_strings(raw_f) }
+            if !spans_to_use.is_empty() {
+                if write_raw_json_pooled(raw_f, spans_to_use, pm, use_v3, mut pooled_body) {
+                    if pooled_body.len() < raw_f.len() {
+                        uses_pool = true
+                    }
+                }
+            }
+        }
+    }
+    let rec_flags: u8 = (comp_mode << 1u8)
+    if use_v3 && (full_ok || uses_pool) {
+        rec_flags = rec_flags | FLAG_RECORD_V3
+    }
+    if !full_ok {
+        rec_flags = rec_flags | FLAG_FULL_RAW
+    }
+    if uses_pool {
+        rec_flags = rec_flags | FLAG_USES_POOL
+    }
+    out.push_byte(rec_flags)
+    if full_ok {
+        if uses_pool {
+            out.push_bytes(pooled_body.view_of())
+        } else {
+            out.push_bytes(plain_body.view_of())
+        }
+    } else if uses_pool {
+        out.push_bytes(pooled_body.view_of())
+    } else {
+        push_bytes_len(mut out, raw_f)
+    }
+    if comp_mode == COMPACT_PROJECTED {
+        write_compact_proj(proj, mut out)
+    } else if comp_mode == COMPACT_RAW_FALLBACK {
+        push_bytes_len(mut out, comp_raw)
+    }
+    meta
+}
+
+pub fn encode_record_pair_opts(
+    full_line: Option<[u8]>,
+    compact_line: Option<[u8]>,
+    pre_parsed: Option<ParsedFullRecord>,
+    pool_map_opt: Option<std.Map<str, u64>>,
+    use_v3: bool,
+    mut out: std.bytes.Bytes,
+) -> RecordMeta fails { RecordError } {
+    if full_line is .Some(raw_f) {
+        if pre_parsed is .Some(pr) {
+            return encode_full_record_body(raw_f, pr.full_ok, pr.fields, pr.raw_spans, compact_line, pool_map_opt, use_v3, mut out)
+        }
+        let parsed: Result<Vec<ParsedField>, RecordError> = try { Result.Ok(parse_json_fields(raw_f)?) } catch { e => Result.Err(e) }
+        if parsed is .Ok(fs) {
+            if is_antigravity_schema(fs) {
+                let re: Result<Vec<u8>, RecordError> = try { Result.Ok(render_fields_json(fs, .None)?) } catch { e => Result.Err(e) }
+                if re is .Ok(got_f) {
+                    if std.bytes.eq(got_f, raw_f) {
+                        return encode_full_record_body(raw_f, true, fs, [], compact_line, pool_map_opt, use_v3, mut out)
+                    }
+                }
+            }
+        }
+        let empty_fs: Vec<ParsedField> = []
+        return encode_full_record_body(raw_f, false, empty_fs, [], compact_line, pool_map_opt, use_v3, mut out)
+    }
+    if compact_line is .Some(raw_c) {
+        let rec_flags: u8 = FLAG_NO_FULL | (COMPACT_RAW_FALLBACK << 1u8)
+        out.push_byte(rec_flags)
+        push_bytes_len(mut out, raw_c)
+        return extract_meta_from_json(raw_c, true)
+    }
+    fail RecordError.Unsupported
+}
+
+// Pre-scan a single encoded record inside a block to lazily load only referenced paged LinePool pages.
+pub fn load_record_pool_pages(
+    fd: std.os.Fd,
+    dctx_h: u64,
+    mut r: std.bytes.Reader,
+    mut cache: tlog.pool.PagedPoolCache,
+) needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    if !cache.is_paged {
+        return
+    }
+    let .Some(rec_flags) = r.u8() else {
+        fail tlog.index.IndexError.Record { err: RecordError.Corrupt }
+    }
+    let no_full = (rec_flags & FLAG_NO_FULL) != 0u8
+    let full_raw = (rec_flags & FLAG_FULL_RAW) != 0u8
+    let uses_pool = (rec_flags & FLAG_USES_POOL) != 0u8
+    let is_v3 = (rec_flags & FLAG_RECORD_V3) != 0u8
+    if no_full || !uses_pool {
+        return
+    }
+    if full_raw {
+        let n_spans = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+        for _ in 0u64..n_spans {
+            let pn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            let .Some(_) = r.take(pn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            let .Some(sm) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            if sm == STR_MODE_POOLED {
+                tlog.pool.load_pooled_str_pages(fd, dctx_h, mut r, is_v3, mut cache)?
+            } else if sm == STR_MODE_RAW {
+                let rn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                let .Some(_) = r.take(rn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            } else {
+                fail tlog.index.IndexError.Record { err: RecordError.Corrupt }
+            }
+        }
+        return
+    }
+    let count = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+    for _ in 0u64..count {
+        let .Some(tag) = r.u8() else {
+            fail tlog.index.IndexError.Record { err: RecordError.Corrupt }
+        }
+        if tag == TAG_CREATED_AT_EPOCH || tag == TAG_STEP_INDEX || tag == TAG_INPUT_TOKENS || tag == TAG_CACHE_READ_TOKENS || tag == TAG_OUTPUT_TOKENS || tag == TAG_EXIT_CODE {
+            let _ = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+        } else if tag == TAG_SOURCE || tag == TAG_TYPE || tag == TAG_STATUS || tag == TAG_MODEL {
+            let .Some(t) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            if t == 255u8 {
+                let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            }
+        } else if tag == TAG_CONTENT || tag == TAG_THINKING || tag == TAG_ERROR {
+            let .Some(sm) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            if sm == STR_MODE_POOLED {
+                tlog.pool.load_pooled_str_pages(fd, dctx_h, mut r, is_v3, mut cache)?
+            } else if sm == STR_MODE_RAW {
+                let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            } else {
+                fail tlog.index.IndexError.Record { err: RecordError.Corrupt }
+            }
+        } else if tag == TAG_TOOL_CALLS {
+            let n_calls = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            for _ in 0u64..n_calls {
+                if is_v3 {
+                    let .Some(t) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                    if t == 255u8 {
+                        let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                        let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                    }
+                } else {
+                    let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                    let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                }
+                let n_args = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                for _ in 0u64..n_args {
+                    if is_v3 {
+                        let .Some(t) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                        if t == 255u8 {
+                            let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                            let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                        }
+                    } else {
+                        let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                        let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                    }
+                    let .Some(am) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                    if am == ARG_MODE_RAW {
+                        let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                        let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                    } else if am == ARG_MODE_SINGLE_POOLED {
+                        tlog.pool.load_pooled_str_pages(fd, dctx_h, mut r, is_v3, mut cache)?
+                    } else if am == ARG_MODE_SPANS_POOLED {
+                        let ns = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                        for _ in 0u64..ns {
+                            let pn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                            let .Some(_) = r.take(pn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                            let .Some(sm) = r.u8() else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                            if sm == STR_MODE_POOLED {
+                                tlog.pool.load_pooled_str_pages(fd, dctx_h, mut r, is_v3, mut cache)?
+                            } else if sm == STR_MODE_RAW {
+                                let rn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                                let .Some(_) = r.take(rn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                            } else {
+                                fail tlog.index.IndexError.Record { err: RecordError.Corrupt }
+                            }
+                        }
+                        let sn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                        let .Some(_) = r.take(sn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+                    } else {
+                        fail tlog.index.IndexError.Record { err: RecordError.Corrupt }
+                    }
+                }
+            }
+        } else if tag == TAG_TRUNCATED_FIELDS {
+            let ns = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            for _ in 0u64..ns {
+                let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+                let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            }
+        } else if tag == TAG_UNKNOWN {
+            let kn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            let .Some(_) = r.take(kn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+            let vn = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            let .Some(_) = r.take(vn) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+        } else {
+            let n = read_varint(mut r) catch { e => fail tlog.index.IndexError.Record { err: e } }
+            let .Some(_) = r.take(n) else { fail tlog.index.IndexError.Record { err: RecordError.Corrupt } }
+        }
+    }
+}
+
+pub fn decode_record_pair_with_pool(
+    mut r: std.bytes.Reader,
+    sel: DecodeSelect,
+    pool: view tlog.pool.PagedPoolCache,
+) -> DecodedPair fails { RecordError } {
+    let .Some(rec_flags) = r.u8() else { fail RecordError.Corrupt }
+    let full_raw = (rec_flags & FLAG_FULL_RAW) != 0u8
+    let no_full = (rec_flags & FLAG_NO_FULL) != 0u8
+    let uses_pool = (rec_flags & FLAG_USES_POOL) != 0u8
+    let is_v3 = (rec_flags & FLAG_RECORD_V3) != 0u8
+    let comp_mode = (rec_flags >> 1u8) & 3u8
+    let out = DecodedPair {}
+    let full_fs: Vec<ParsedField> = []
+    let full_bytes: Vec<u8> = []
+    let has_full_fs = false
+    let need_full_bytes = sel.want_full || (sel.want_compact && comp_mode == COMPACT_SAME)
+    if !no_full {
+        if full_raw {
+            if uses_pool {
+                let decoded = read_raw_json_pooled(mut r, pool, is_v3)?
+                if sel.want_meta {
+                    out.meta = extract_meta_from_json(decoded, sel.want_search_text)
+                }
+                if need_full_bytes {
+                    full_bytes = decoded
+                }
+            } else {
+                let bs = read_bytes_len(mut r)?
+                if need_full_bytes {
+                    full_bytes = bs.to_vec()
+                }
+                if sel.want_meta {
+                    out.meta = extract_meta_from_json(bs, sel.want_search_text)
+                }
+            }
+        } else {
+            full_fs = if uses_pool {
+                read_structured_fields_pooled(mut r, pool, is_v3)?
+            } else {
+                read_structured_fields(mut r, is_v3)?
+            }
+            has_full_fs = true
+            if sel.want_meta {
+                out.meta = meta_from_fields(full_fs, sel.want_search_text)
+            }
+            if need_full_bytes {
+                full_bytes = render_fields_json(full_fs, .None)?
+            }
+        }
+        if sel.want_full {
+            if sel.want_compact && comp_mode == COMPACT_SAME {
+                out.full_line = .Some(full_bytes.clone())
+            } else {
+                out.full_line = .Some(full_bytes)
+                full_bytes = []
+            }
+        }
+    }
+    if comp_mode == COMPACT_SAME {
+        if sel.want_compact && !no_full {
+            out.compact_line = .Some(full_bytes)
+        }
+    } else if comp_mode == COMPACT_PROJECTED {
+        let proj = read_compact_proj(mut r)?
+        if sel.want_compact {
+            if !has_full_fs { fail RecordError.Corrupt }
+            out.compact_line = .Some(render_fields_json(full_fs, .Some(proj))?)
+        }
+    } else if comp_mode == COMPACT_RAW_FALLBACK {
+        let bs = read_bytes_len(mut r)?
+        if sel.want_compact {
+            out.compact_line = .Some(bs.to_vec())
+        }
+        if no_full && sel.want_meta {
+            out.meta = extract_meta_from_json(bs, sel.want_search_text)
+        }
+    }
+    out
+}
+
+pub fn decode_record_pair(mut r: std.bytes.Reader, sel: DecodeSelect) -> DecodedPair fails { RecordError } {
+    let empty_pool = tlog.pool.PagedPoolCache.empty()
+    let dp = DecodedPair {}
+    let .Some(rec_flags) = r.u8() else { fail RecordError.Corrupt }
+    let full_raw = (rec_flags & FLAG_FULL_RAW) != 0u8
+    let no_full = (rec_flags & FLAG_NO_FULL) != 0u8
+    let uses_pool = (rec_flags & FLAG_USES_POOL) != 0u8
+    let is_v3 = (rec_flags & FLAG_RECORD_V3) != 0u8
+    if uses_pool {
+        fail RecordError.Unsupported
+    }
+    let comp_mode = (rec_flags >> 1u8) & 3u8
+    let full_fs: Vec<ParsedField> = []
+    let full_bytes: Vec<u8> = []
+    let has_full_fs = false
+    let need_full_bytes = sel.want_full || (sel.want_compact && comp_mode == COMPACT_SAME)
+    if !no_full {
+        if full_raw {
+            let bs = read_bytes_len(mut r)?
+            if need_full_bytes {
+                full_bytes = bs.to_vec()
+            }
+            if sel.want_meta {
+                dp.meta = extract_meta_from_json(bs, sel.want_search_text)
+            }
+        } else {
+            full_fs = read_structured_fields(mut r, is_v3)?
+            has_full_fs = true
+            if sel.want_meta {
+                dp.meta = meta_from_fields(full_fs, sel.want_search_text)
+            }
+            if need_full_bytes {
+                full_bytes = render_fields_json(full_fs, .None)?
+            }
+        }
+        if sel.want_full {
+            if sel.want_compact && comp_mode == COMPACT_SAME {
+                dp.full_line = .Some(full_bytes.clone())
+            } else {
+                dp.full_line = .Some(full_bytes)
+                full_bytes = []
+            }
+        }
+    }
+    if comp_mode == COMPACT_SAME {
+        if sel.want_compact && !no_full {
+            dp.compact_line = .Some(full_bytes)
+        }
+    } else if comp_mode == COMPACT_PROJECTED {
+        let proj = read_compact_proj(mut r)?
+        if sel.want_compact {
+            if !has_full_fs { fail RecordError.Corrupt }
+            dp.compact_line = .Some(render_fields_json(full_fs, .Some(proj))?)
+        }
+    } else if comp_mode == COMPACT_RAW_FALLBACK {
+        let bs = read_bytes_len(mut r)?
+        if sel.want_compact {
+            dp.compact_line = .Some(bs.to_vec())
+        }
+        if no_full && sel.want_meta {
+            dp.meta = extract_meta_from_json(bs, sel.want_search_text)
+        }
+    }
+    let _ = empty_pool
+    dp
+}
+
+// Skip one record in `r` without decoding its strings or rendering JSON, returning the byte span of that record.
+pub fn skip_one_record(mut r: std.bytes.Reader) -> Result<u64, RecordError> {
+    let start_pos = r.pos()
+    let .Some(rec_flags) = r.u8() else { return .Err(RecordError.Corrupt) }
+    let full_raw = (rec_flags & FLAG_FULL_RAW) != 0u8
+    let no_full = (rec_flags & FLAG_NO_FULL) != 0u8
+    let uses_pool = (rec_flags & FLAG_USES_POOL) != 0u8
+    let is_v3 = (rec_flags & FLAG_RECORD_V3) != 0u8
+    let comp_mode = (rec_flags >> 1u8) & 3u8
+    let skip_res: Result<(), RecordError> = try {
+        if !no_full {
+            if full_raw {
+                if uses_pool {
+                    let ns = read_varint(mut r)?
+                    for _ in 0u64..ns {
+                        let pn = read_varint(mut r)?
+                        let .Some(_) = r.take(pn) else { fail RecordError.Corrupt }
+                        let .Some(sm) = r.u8() else { fail RecordError.Corrupt }
+                        if sm == STR_MODE_POOLED {
+                            skip_pooled_str(mut r, is_v3)?
+                        } else if sm == STR_MODE_RAW {
+                            let rn = read_varint(mut r)?
+                            let .Some(_) = r.take(rn) else { fail RecordError.Corrupt }
+                        } else {
+                            fail RecordError.Corrupt
+                        }
+                    }
+                    let sn = read_varint(mut r)?
+                    let .Some(_) = r.take(sn) else { fail RecordError.Corrupt }
+                } else {
+                    let n = read_varint(mut r)?
+                    let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                }
+            } else {
+                let count = read_varint(mut r)?
+                for _ in 0u64..count {
+                    let .Some(tag) = r.u8() else { fail RecordError.Corrupt }
+                    if tag == TAG_CREATED_AT_EPOCH || tag == TAG_STEP_INDEX || tag == TAG_INPUT_TOKENS || tag == TAG_CACHE_READ_TOKENS || tag == TAG_OUTPUT_TOKENS || tag == TAG_EXIT_CODE {
+                        let _ = read_varint(mut r)?
+                    } else if tag == TAG_SOURCE || tag == TAG_TYPE || tag == TAG_STATUS || tag == TAG_MODEL {
+                        let .Some(t) = r.u8() else { fail RecordError.Corrupt }
+                        if t == 255u8 {
+                            let n = read_varint(mut r)?
+                            let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                        }
+                    } else if uses_pool && (tag == TAG_CONTENT || tag == TAG_THINKING || tag == TAG_ERROR) {
+                        let .Some(sm) = r.u8() else { fail RecordError.Corrupt }
+                        if sm == STR_MODE_POOLED {
+                            skip_pooled_str(mut r, is_v3)?
+                        } else if sm == STR_MODE_RAW {
+                            let n = read_varint(mut r)?
+                            let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                        } else {
+                            fail RecordError.Corrupt
+                        }
+                    } else if tag == TAG_TOOL_CALLS {
+                        let nc = read_varint(mut r)?
+                        for _ in 0u64..nc {
+                            if is_v3 {
+                                let .Some(t) = r.u8() else { fail RecordError.Corrupt }
+                                if t == 255u8 {
+                                    let n = read_varint(mut r)?
+                                    let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                                }
+                            } else {
+                                let n = read_varint(mut r)?
+                                let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                            }
+                            let na = read_varint(mut r)?
+                            for _ in 0u64..na {
+                                if is_v3 {
+                                    let .Some(t) = r.u8() else { fail RecordError.Corrupt }
+                                    if t == 255u8 {
+                                        let n = read_varint(mut r)?
+                                        let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                                    }
+                                } else {
+                                    let n = read_varint(mut r)?
+                                    let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                                }
+                                if uses_pool {
+                                    let .Some(am) = r.u8() else { fail RecordError.Corrupt }
+                                    if am == ARG_MODE_RAW {
+                                        let n = read_varint(mut r)?
+                                        let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                                    } else if am == ARG_MODE_SINGLE_POOLED {
+                                        skip_pooled_str(mut r, is_v3)?
+                                    } else if am == ARG_MODE_SPANS_POOLED {
+                                        let ns = read_varint(mut r)?
+                                        for _ in 0u64..ns {
+                                            let pn = read_varint(mut r)?
+                                            let .Some(_) = r.take(pn) else { fail RecordError.Corrupt }
+                                            let .Some(sm) = r.u8() else { fail RecordError.Corrupt }
+                                            if sm == STR_MODE_POOLED {
+                                                skip_pooled_str(mut r, is_v3)?
+                                            } else if sm == STR_MODE_RAW {
+                                                let rn = read_varint(mut r)?
+                                                let .Some(_) = r.take(rn) else { fail RecordError.Corrupt }
+                                            } else {
+                                                fail RecordError.Corrupt
+                                            }
+                                        }
+                                        let sn = read_varint(mut r)?
+                                        let .Some(_) = r.take(sn) else { fail RecordError.Corrupt }
+                                    } else {
+                                        fail RecordError.Corrupt
+                                    }
+                                } else {
+                                    let n = read_varint(mut r)?
+                                    let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                                }
+                            }
+                        }
+                    } else if tag == TAG_TRUNCATED_FIELDS {
+                        let ns = read_varint(mut r)?
+                        for _ in 0u64..ns {
+                            let n = read_varint(mut r)?
+                            let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                        }
+                    } else if tag == TAG_UNKNOWN {
+                        let kn = read_varint(mut r)?
+                        let .Some(_) = r.take(kn) else { fail RecordError.Corrupt }
+                        let vn = read_varint(mut r)?
+                        let .Some(_) = r.take(vn) else { fail RecordError.Corrupt }
+                    } else {
+                        let n = read_varint(mut r)?
+                        let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+                    }
+                }
+            }
+        }
+        if comp_mode == COMPACT_PROJECTED {
+            let _ = read_compact_proj(mut r)?
+        } else if comp_mode == COMPACT_RAW_FALLBACK {
+            let n = read_varint(mut r)?
+            let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match skip_res {
+        .Ok(_) => .Ok(r.pos() - start_pos),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn skip_pooled_str(mut r: std.bytes.Reader, is_v3: bool) fails { RecordError } {
+    let n_lines: u64 = if is_v3 {
+        let hv = read_varint(mut r)?
+        hv >> 1u64
+    } else {
+        read_varint(mut r)?
+    }
+    let emitted: u64 = 0u64
+    while emitted < n_lines {
+        let .Some(op) = r.u8() else { fail RecordError.Corrupt }
+        if op == 1u8 {
+            let _ = read_varint(mut r)?
+            let run_len = read_varint(mut r)?
+            if run_len == 0u64 || run_len > n_lines - emitted { fail RecordError.Corrupt }
+            emitted += run_len
+        } else if op == 0u8 {
+            let lit_lines: u64 = if is_v3 { read_varint(mut r)? } else { 1u64 }
+            if lit_lines == 0u64 || lit_lines > n_lines - emitted { fail RecordError.Corrupt }
+            let n = read_varint(mut r)?
+            let .Some(_) = r.take(n) else { fail RecordError.Corrupt }
+            emitted += lit_lines
+        } else {
+            fail RecordError.Corrupt
+        }
+    }
+}
