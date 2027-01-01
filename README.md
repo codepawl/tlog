@@ -136,10 +136,10 @@ Cross-harness metadata filtering (`--role`, `--type`, `--tool`) works out of the
 Requires Blood `0.0.28+` and `clang` (`BLOOD_CC` on Windows).
 
 ```bash
-blood check package.blood
-blood lint package.blood
-blood test --release package.blood
-blood build tlog.main --release -o build/tlog package.blood
+blood check
+blood lint
+blood test --release
+blood build tlog.main --release -o build/tlog
 ```
 
 On Windows, output `-o build/tlog.exe`.

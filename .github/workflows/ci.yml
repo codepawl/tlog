@@ -62,14 +62,14 @@ jobs:
       - name: Check, lint, test, and build (release)
         shell: bash
         run: |
-          blood check package.blood
-          blood lint package.blood
-          blood test --release package.blood
+          blood check
+          blood lint
+          blood test --release
           mkdir -p build
           if [ "$RUNNER_OS" = "Windows" ]; then
-            blood build tlog.main --release -o build/tlog.exe package.blood
+            blood build tlog.main --release -o build/tlog.exe
           else
-            blood build tlog.main --release -o build/tlog package.blood
+            blood build tlog.main --release -o build/tlog
           fi
 
       - name: Run integration test suite
