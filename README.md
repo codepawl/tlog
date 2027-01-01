@@ -2,6 +2,32 @@
 
 `tlog` is a single-file, byte-exact lossless archive and fast-query format for AI agent JSONL transcripts (Antigravity, Codex CLI, Claude Code, `batten`, and arbitrary JSONL). It is written in **Blood 0.0.28** and statically links vendored **libzstd 1.5.7**.
 
+## Install
+
+Download a single self-contained binary (`~1.5 MiB` macOS `arm64`, `~2.0 MiB` Windows `x86_64`, zero runtime dependencies) into your `PATH`:
+
+**macOS (`arm64`):**
+
+```bash
+curl -fsSL https://github.com/codepawl/tlog/releases/latest/download/tlog-macos-arm64 -o ~/.local/bin/tlog && chmod +x ~/.local/bin/tlog
+```
+
+**Windows (`x86_64`, PowerShell):**
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null; irm https://github.com/codepawl/tlog/releases/latest/download/tlog-windows-x86_64.exe -OutFile "$HOME\.local\bin\tlog.exe"
+```
+
+## Quickstart
+
+```bash
+tlog encode session.jsonl                  # creates session.tlog
+tlog inspect session.tlog                  # fast metadata + CRC check
+tlog query session.tlog -k "error" --raw | jq .
+tlog verify session.tlog session.jsonl
+tlog decode session.tlog                   # restores session.jsonl byte-for-byte
+```
+
 ## Why `.tlog`
 
 AI agent logs balloon because the same tool outputs, source files, and system context repeat across dozens of turns, and paired `full`/`compact` logs duplicate nearly every record. Plain `gzip` or `zstd` compresses well only if you decompress the whole file to read a single turn.
@@ -53,21 +79,25 @@ Batch 1 highlights:
 ## CLI usage
 
 ```text
-tlog <encode|decode|append|compact|query|verify|inspect|train-dict> [options]
+tlog <encode|decode|append|compact|query|verify|inspect|train-dict|--version> [options]
 
-  encode     --full <path> [--compact <path>] --out <archive.tlog> [--conv <id>] [--dict <zdict>]
-             [--block-steps N] [--block-cap BYTES] [--level N] [--pool-mode paged|solid] [--no-pool]
-  decode     --in <archive.tlog> [--out-full <path>] [--out-compact <path>] [--dict <zdict>]
-  append     --in <archive.tlog> (--full-line <json> | --full-file <path> | --stdin)
+  encode     [full.jsonl] [out.tlog] [--full <path>] [--compact <path>] [-o|--out <archive.tlog>]
+             [--conv <id>] [--dict <zdict>] [--block-steps N] [--block-cap BYTES] [--level N]
+             [--pool-mode paged|solid] [--no-pool]
+  decode     [archive.tlog] [out.jsonl] [--in <archive.tlog>] [-o|--out-full <path>]
+             [--out-compact <path>] [--dict <zdict>]
+  append     [archive.tlog] [--in <archive.tlog>] (--full-line <json> | --full-file <path> | --stdin)
              [--compact-line <json> | --compact-file <path>] [--durable]
-  compact    --in <archive.tlog> [--dict <zdict>] [--block-steps N] [--block-cap BYTES]
-             [--level N] [--pool-mode paged|solid] [--no-pool]
-  query      --in <dir_or_tlog> [--conv <id>] [--steps a..b] [--lines a..b]
-             [--role r] [--type t] [--tool n] [--keyword s]
-             [--view full|compact] [--limit N] [--offset N] [--dict <zdict>] [--json | --raw]
-  verify     --in <archive.tlog> --full <path> [--compact <path>] [--dict <zdict>]
-  inspect    --in <archive.tlog> [--json]
-  train-dict --in <jsonl_or_dir> --out <corpus.zdict> [--size BYTES]
+  compact    [archive.tlog] [--in <archive.tlog>] [--dict <zdict>] [--block-steps N]
+             [--block-cap BYTES] [--level N] [--pool-mode paged|solid] [--no-pool]
+  query      [dir_or_tlog] [--in <dir_or_tlog>] [--conv <id>] [--steps a..b] [--lines a..b]
+             [--role r] [--type t] [--tool n] [-k|--keyword s] [--view full|compact]
+             [-n|--limit N] [--offset N] [--dict <zdict>] [--json | --raw]
+  verify     [archive.tlog] [full.jsonl] [compact.jsonl] [--in <archive.tlog>]
+             [--full <path>] [--compact <path>] [--dict <zdict>]
+  inspect    [archive.tlog] [--in <archive.tlog>] [--json]
+  train-dict [jsonl_or_dir] [corpus.zdict] [--in <jsonl_or_dir>] [-o|--out <corpus.zdict>] [--size BYTES]
+  --version  print tlog version
 ```
 
 Cross-harness metadata filtering (`--role`, `--type`, `--tool`) works out of the box across Antigravity, Codex CLI (`payload.role`, `payload.type`, `payload.name`), Claude Code (`message.role`, `message.content[].tool_use`), and `batten` (`kind`, `payload.role`, `payload.toolName`).

@@ -13,6 +13,6 @@ Initial public release of `tlog`, a single-file, byte-exact lossless archive and
 - Streaming `verify` comparing decoded chunks directly against expected on-disk files with bounded RAM.
 - Bounded zstd decompression via `tlog_zstd_frame_content_size` (`MAX_DECOMPRESS_BYTES = 256 MiB`).
 - Crash-safe sibling `.wal` (`TWAL` CRC32C frames) with torn-tail recovery, exclusive OS file lock, atomic archive swap, and transient swap retry for concurrent readers.
-- CLI commands: `encode`, `decode`, `append`, `compact`, `query` (including `--raw` and `--json`), `verify`, `inspect` (`--json`), and `train-dict`.
+- CLI commands: `encode`, `decode`, `append`, `compact`, `query` (including `--raw` and `--json`), `verify`, `inspect` (`--json`), `train-dict`, and `--version`/`-V`, with positional path shortcuts and `-o`/`-k`/`-n` aliases.
 - Cross-harness metadata adapter normalizing `--role`, `--type`, and `--tool` queries across Antigravity, Codex CLI, Claude Code, and `batten`.
-- Verified cross-OS parity across Windows `x86_64` and macOS `arm64`.
+- Prebuilt single-file release binaries for Windows `x86_64` and macOS `arm64` with SHA-256 checksums.

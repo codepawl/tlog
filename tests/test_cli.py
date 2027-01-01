@@ -455,6 +455,39 @@ class TestTlogCli(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("65535", (proc.stdout + proc.stderr).decode("utf-8", errors="replace"))
 
+    def test_version_and_ergonomic_positional_cli(self) -> None:
+        for flag in ("--version", "-V", "version"):
+            v = run_tlog([flag]).stdout.decode("utf-8").strip()
+            self.assertEqual(v, "tlog 0.1.0")
+
+        l0 = dump_json({"step_index": 0, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "ergo_needle_0"})
+        l1 = dump_json({"step_index": 1, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "ergo_needle_1"})
+        src = self.tmp_dir / "session.jsonl"
+        src.write_bytes(l0 + b"\n")
+        arch = self.tmp_dir / "session.tlog"
+
+        run_tlog(["encode", str(src)])
+        self.assertTrue(arch.is_file())
+
+        info = json.loads(run_tlog(["inspect", str(arch), "--json"]).stdout)
+        self.assertTrue(info["crc_ok"])
+        run_tlog(["verify", str(arch), str(src)])
+
+        q = run_tlog(["query", str(arch), "-k", "ergo_needle_0", "-n", "1", "--raw"]).stdout.splitlines()
+        self.assertEqual(q, [l0])
+
+        run_tlog(["append", str(arch), "--full-line", l1.decode("utf-8")])
+        run_tlog(["compact", str(arch)])
+
+        src.unlink()
+        run_tlog(["decode", str(arch)])
+        self.assertTrue(src.is_file())
+        self.assertEqual(src.read_bytes(), l0 + b"\n" + l1 + b"\n")
+
+        # Unknown flags and extra positional args must fail loudly.
+        self.assertNotEqual(run_tlog(["inspect", str(arch), "-z"], check=False).returncode, 0)
+        self.assertNotEqual(run_tlog(["inspect", str(arch), "extra_arg"], check=False).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
