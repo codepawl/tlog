@@ -1,0 +1,10 @@
+title = "tlog gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Upstream libzstd 1.5.7 xxhash.h AVX-512 variable names (key_vec/secret) trigger generic-api-key"
+paths = [
+    '''vendor/zstd/lib/common/xxhash\.h$''',
+]
