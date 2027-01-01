@@ -1,0 +1,549 @@
+namespace tlog.sweep
+
+@derive(Copy, Eq, Show)
+pub enum SweepHarness {
+    Dir,
+    Antigravity,
+    Codex,
+    Claude,
+}
+
+pub fn harness_name(h: SweepHarness) -> str {
+    match h {
+        .Dir => "dir",
+        .Antigravity => "antigravity",
+        .Codex => "codex",
+        .Claude => "claude",
+    }
+}
+
+pub fn parse_harness(val: str) -> SweepHarness fails { tlog.index.IndexError } {
+    if val == "dir" { return .Dir }
+    if val == "antigravity" { return .Antigravity }
+    if val == "codex" { return .Codex }
+    if val == "claude" { return .Claude }
+    fail tlog.index.IndexError.InvalidArg { msg: "--harness must be dir, antigravity, codex, or claude" }
+}
+
+pub struct SweepConfig {
+    pub harness: SweepHarness = .Dir,
+    pub root_dir: Option<str> = .None,
+    pub out_dir: Option<str> = .None,
+    pub min_age_hours: u64 = 6,
+    pub apply: bool = false,
+    pub prune_source: bool = false,
+    pub encode_cfg: tlog.codec.EncodeConfig = tlog.codec.EncodeConfig {},
+}
+
+pub struct SweepItemReport {
+    pub status: str,
+    pub conv_id: str,
+    pub source_full: str,
+    pub archive_path: str,
+    pub raw_bytes: u64,
+    pub archive_bytes: u64,
+    pub error_msg: str,
+}
+
+pub struct SweepSummary {
+    pub mode: str,
+    pub harness: str,
+    pub root_dir: str,
+    pub out_dir: str,
+    pub min_age_hours: u64,
+    pub prune_source: bool,
+    pub discovered: u64,
+    pub eligible: u64,
+    pub archived: u64,
+    pub verified: u64,
+    pub pruned: u64,
+    pub skipped_active: u64,
+    pub skipped_up_to_date: u64,
+    pub skipped_changed: u64,
+    pub errors: u64,
+    pub raw_bytes_total: u64,
+    pub archive_bytes_total: u64,
+    pub items: Vec<SweepItemReport>,
+}
+
+priv struct SweepCandidate {
+    conv_id: str,
+    full_path: str,
+    full_len: u64,
+    full_mtime_ns: i64,
+    compact_path: Option<str>,
+    compact_len: u64,
+    compact_mtime_ns: i64,
+    archive_path: str,
+    raw_bytes: u64,
+    newest_mtime_ns: i64,
+}
+
+priv const MAX_WALK_DEPTH: u64 = 8
+priv const NS_PER_HOUR: i64 = 3_600_000_000_000
+
+priv fn clamp_conv_id(s: str) -> str {
+    if s.len() <= tlog.format.MAX_CONV_ID_LEN {
+        return s.clone()
+    }
+    let end = std.text.floor_char_boundary(s, tlog.format.MAX_CONV_ID_LEN)
+    s[0u64..end].clone()
+}
+
+priv fn is_uuid_like(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    s.byte(8u64) == 45u8 && s.byte(13u64) == 45u8 && s.byte(18u64) == 45u8 && s.byte(23u64) == 45u8
+}
+
+priv fn extract_conv_id(stem: str, rel_dir: str) -> str {
+    if stem.len() >= 36u64 {
+        let tail = stem[(stem.len() - 36u64)..stem.len()]
+        if is_uuid_like(tail) {
+            return tail.clone()
+        }
+    }
+    if !rel_dir.is_empty() {
+        let norm = rel_dir.replace("\\", "/")
+        let parts = std.text.split(norm, "/")
+        for part in parts {
+            if is_uuid_like(part) {
+                return part.clone()
+            }
+        }
+    }
+    if stem.is_empty() {
+        return "default"
+    }
+    clamp_conv_id(stem)
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } fails { tlog.index.IndexError } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(u) {
+        if !u.is_empty() {
+            return u
+        }
+    }
+    fail tlog.index.IndexError.InvalidArg { msg: "could not determine home directory (HOME/USERPROFILE unset)" }
+}
+
+priv fn resolve_roots(cfg: SweepConfig) -> (str, str) needs { std.sys.Env } fails { tlog.index.IndexError } {
+    let flavor = std.path.host_flavor()
+    let root = match cfg.root_dir {
+        .Some(r) => r.clone(),
+        .None => match cfg.harness {
+            .Antigravity => std.path.join_in(flavor, home_dir()?, ".gemini/antigravity/brain"),
+            .Codex => std.path.join_in(flavor, home_dir()?, ".codex/sessions"),
+            .Claude => std.path.join_in(flavor, home_dir()?, ".claude/projects"),
+            .Dir => fail tlog.index.IndexError.InvalidArg { msg: "sweep requires <root_dir> or --harness <antigravity|codex|claude>" },
+        },
+    }
+    let out = match cfg.out_dir {
+        .Some(o) => o.clone(),
+        .None => std.path.join_in(flavor, root, ".tlog-archives"),
+    }
+    (root, out)
+}
+
+priv fn try_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+priv fn discover_antigravity(
+    root: str,
+    out_dir: str,
+    mut cands: Vec<SweepCandidate>,
+) needs { std.sys.Fs } fails { tlog.index.IndexError } {
+    let flavor = std.path.host_flavor()
+    let entries = std.sys.Fs.list(root) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    for e in entries {
+        if e.kind != .Dir || e.name.starts_with(".") {
+            continue
+        }
+        let conv_dir = std.path.join_in(flavor, root, e.name)
+        let logs_dir = std.path.join_in(flavor, conv_dir, ".system_generated/logs")
+        let full_path = std.path.join_in(flavor, logs_dir, "transcript_full.jsonl")
+        let .Some(fst) = try_lstat(full_path) else { continue }
+        if fst.kind != .File || fst.len == 0u64 {
+            continue
+        }
+        let comp_path_cand = std.path.join_in(flavor, logs_dir, "transcript.jsonl")
+        let comp_opt: Option<str> = .None
+        let comp_len: u64 = 0u64
+        let comp_mtime_ns: i64 = 0i64
+        let newest = fst.modified.ns
+        if try_lstat(comp_path_cand) is .Some(cst) {
+            if cst.kind == .File && cst.len > 0u64 {
+                comp_opt = .Some(comp_path_cand)
+                comp_len = cst.len
+                comp_mtime_ns = cst.modified.ns
+                if cst.modified.ns > newest {
+                    newest = cst.modified.ns
+                }
+            }
+        }
+        let cid = clamp_conv_id(e.name)
+        let arch_path = std.path.join_in(flavor, out_dir, "${e.name}.tlog")
+        cands.push(SweepCandidate {
+            conv_id: cid,
+            full_path: full_path,
+            full_len: fst.len,
+            full_mtime_ns: fst.modified.ns,
+            compact_path: comp_opt,
+            compact_len: comp_len,
+            compact_mtime_ns: comp_mtime_ns,
+            archive_path: arch_path,
+            raw_bytes: fst.len + comp_len,
+            newest_mtime_ns: newest,
+        })
+    }
+}
+
+priv fn walk_jsonl_recursive(
+    cur_dir: str,
+    rel_dir: str,
+    out_dir: str,
+    depth: u64,
+    mut cands: Vec<SweepCandidate>,
+) needs { std.sys.Fs } fails { tlog.index.IndexError } {
+    if depth > MAX_WALK_DEPTH {
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let arch_dir = if rel_dir.is_empty() { out_dir.clone() } else { std.path.join_in(flavor, out_dir, rel_dir) }
+    let entries = std.sys.Fs.list(cur_dir) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        let fp = std.path.join_in(flavor, cur_dir, e.name)
+        if e.kind == .Dir {
+            let next_rel = if rel_dir.is_empty() { e.name.clone() } else { std.path.join_in(flavor, rel_dir, e.name) }
+            walk_jsonl_recursive(fp, next_rel, out_dir, depth + 1u64, mut cands)?
+        } else if e.kind == .File && e.name.ends_with(".jsonl") && e.name.len() > 6u64 {
+            let .Some(fst) = try_lstat(fp) else { continue }
+            if fst.kind != .File || fst.len == 0u64 {
+                continue
+            }
+            let stem = e.name[0u64..(e.name.len() - 6u64)].clone()
+            let arch_path = std.path.join_in(flavor, arch_dir, "${stem}.tlog")
+            cands.push(SweepCandidate {
+                conv_id: extract_conv_id(stem, rel_dir),
+                full_path: fp,
+                full_len: fst.len,
+                full_mtime_ns: fst.modified.ns,
+                compact_path: .None,
+                compact_len: 0u64,
+                compact_mtime_ns: 0i64,
+                archive_path: arch_path,
+                raw_bytes: fst.len,
+                newest_mtime_ns: fst.modified.ns,
+            })
+        }
+    }
+}
+
+priv fn sort_candidates(mut cands: Vec<SweepCandidate>) {
+    let n = cands.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && cands[j - 1u64].full_path > cands[j].full_path {
+            cands.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn archive_is_up_to_date(cand: SweepCandidate) -> bool needs { std.sys.Fs } {
+    let .Some(ast) = try_lstat(cand.archive_path) else {
+        return false
+    }
+    if ast.kind != .File || ast.len == 0u64 || ast.modified.ns < cand.newest_mtime_ns {
+        return false
+    }
+    let inspect_res: Result<tlog.wal.ArchiveInspectInfo, tlog.index.IndexError> = try {
+        Result.Ok(tlog.wal.inspect_archive(cand.archive_path)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    inspect_res is .Ok(_)
+}
+
+priv fn source_matches_snapshot(cand: SweepCandidate) -> bool needs { std.sys.Fs } {
+    let .Some(fst) = try_lstat(cand.full_path) else {
+        return false
+    }
+    if fst.kind != .File || fst.len != cand.full_len || fst.modified.ns != cand.full_mtime_ns {
+        return false
+    }
+    if cand.compact_path is .Some(cp) {
+        let .Some(cst) = try_lstat(cp) else {
+            return false
+        }
+        if cst.kind != .File || cst.len != cand.compact_len || cst.modified.ns != cand.compact_mtime_ns {
+            return false
+        }
+    }
+    true
+}
+
+priv fn archive_and_verify_one(
+    cand: SweepCandidate,
+    encode_cfg: tlog.codec.EncodeConfig,
+) -> u64 needs { std.sys.Fs, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let full_bytes = std.sys.Fs.read(cand.full_path) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    let comp_bytes_opt: Option<Vec<u8>> = if cand.compact_path is .Some(cp) {
+        .Some(std.sys.Fs.read(cp) catch { e => fail tlog.index.IndexError.Io { err: e } })
+    } else {
+        .None
+    }
+    let enc = if comp_bytes_opt is .Some(cb) {
+        tlog.codec.encode_jsonl_archive_v2(full_bytes, .Some(cb.view_of()), encode_cfg, .None) catch {
+            e => fail tlog.index.IndexError.Codec { err: e },
+        }
+    } else {
+        tlog.codec.encode_jsonl_archive_v2(full_bytes, .None, encode_cfg, .None) catch {
+            e => fail tlog.index.IndexError.Codec { err: e },
+        }
+    }
+    tlog.wal.ensure_parent_dir(cand.archive_path)?
+    tlog.index.write_tlog_archive_v2(
+        cand.archive_path,
+        cand.conv_id,
+        enc,
+        cand.compact_path.is_some(),
+        0u64,
+    )?
+    tlog.wal.verify_archive_streaming(cand.archive_path, cand.full_path, cand.compact_path, .None)?
+    let _ = tlog.wal.inspect_archive(cand.archive_path)?
+    let ast = std.sys.Fs.lstat(cand.archive_path) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    ast.len
+}
+
+pub fn run_sweep(cfg: SweepConfig) -> SweepSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    if cfg.prune_source && !cfg.apply {
+        fail tlog.index.IndexError.InvalidArg { msg: "--prune-source requires --apply" }
+    }
+    let (root, out_dir) = resolve_roots(cfg)?
+    let cands: Vec<SweepCandidate> = []
+    match cfg.harness {
+        .Antigravity => discover_antigravity(root, out_dir, mut cands)?,
+        _ => walk_jsonl_recursive(root, "", out_dir, 0u64, mut cands)?,
+    }
+    sort_candidates(mut cands)
+
+    let now_ns = std.sys.Clock.wall().ns
+    let min_age_ns = cfg.min_age_hours.to_i64() * NS_PER_HOUR
+
+    let summary = SweepSummary {
+        mode: if cfg.apply { "apply" } else { "dry-run" },
+        harness: harness_name(cfg.harness),
+        root_dir: root,
+        out_dir: out_dir,
+        min_age_hours: cfg.min_age_hours,
+        prune_source: cfg.prune_source,
+        discovered: cands.len(),
+        eligible: 0u64,
+        archived: 0u64,
+        verified: 0u64,
+        pruned: 0u64,
+        skipped_active: 0u64,
+        skipped_up_to_date: 0u64,
+        skipped_changed: 0u64,
+        errors: 0u64,
+        raw_bytes_total: 0u64,
+        archive_bytes_total: 0u64,
+        items: [],
+    }
+
+    for cand in cands {
+        if cfg.min_age_hours > 0u64 && (now_ns - cand.newest_mtime_ns) < min_age_ns {
+            summary.skipped_active += 1u64
+            summary.items.push(SweepItemReport {
+                status: "skipped_active",
+                conv_id: cand.conv_id.clone(),
+                source_full: cand.full_path.clone(),
+                archive_path: cand.archive_path.clone(),
+                raw_bytes: cand.raw_bytes,
+                archive_bytes: 0u64,
+                error_msg: "",
+            })
+            continue
+        }
+        if archive_is_up_to_date(cand) {
+            summary.skipped_up_to_date += 1u64
+            summary.items.push(SweepItemReport {
+                status: "skipped_up_to_date",
+                conv_id: cand.conv_id.clone(),
+                source_full: cand.full_path.clone(),
+                archive_path: cand.archive_path.clone(),
+                raw_bytes: cand.raw_bytes,
+                archive_bytes: 0u64,
+                error_msg: "",
+            })
+            continue
+        }
+        summary.eligible += 1u64
+        summary.raw_bytes_total += cand.raw_bytes
+        if !cfg.apply {
+            summary.items.push(SweepItemReport {
+                status: "would_archive",
+                conv_id: cand.conv_id.clone(),
+                source_full: cand.full_path.clone(),
+                archive_path: cand.archive_path.clone(),
+                raw_bytes: cand.raw_bytes,
+                archive_bytes: 0u64,
+                error_msg: "",
+            })
+            continue
+        }
+        let arch_res: Result<u64, tlog.index.IndexError> = try {
+            Result.Ok(archive_and_verify_one(cand, cfg.encode_cfg)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match arch_res {
+            .Err(e) => {
+                summary.errors += 1u64
+                summary.items.push(SweepItemReport {
+                    status: "error",
+                    conv_id: cand.conv_id.clone(),
+                    source_full: cand.full_path.clone(),
+                    archive_path: cand.archive_path.clone(),
+                    raw_bytes: cand.raw_bytes,
+                    archive_bytes: 0u64,
+                    error_msg: e.message(),
+                })
+            },
+            .Ok(arch_bytes) => {
+                summary.archived += 1u64
+                summary.verified += 1u64
+                summary.archive_bytes_total += arch_bytes
+                if !cfg.prune_source {
+                    summary.items.push(SweepItemReport {
+                        status: "archived",
+                        conv_id: cand.conv_id.clone(),
+                        source_full: cand.full_path.clone(),
+                        archive_path: cand.archive_path.clone(),
+                        raw_bytes: cand.raw_bytes,
+                        archive_bytes: arch_bytes,
+                        error_msg: "",
+                    })
+                } else if !source_matches_snapshot(cand) {
+                    summary.skipped_changed += 1u64
+                    summary.items.push(SweepItemReport {
+                        status: "skipped_changed",
+                        conv_id: cand.conv_id.clone(),
+                        source_full: cand.full_path.clone(),
+                        archive_path: cand.archive_path.clone(),
+                        raw_bytes: cand.raw_bytes,
+                        archive_bytes: arch_bytes,
+                        error_msg: "source changed during encode; kept source",
+                    })
+                } else {
+                    let rm_res: Result<(), std.sys.IoError> = try {
+                        std.sys.Fs.remove(cand.full_path)?
+                        if cand.compact_path is .Some(cp) {
+                            std.sys.Fs.remove(cp)?
+                        }
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match rm_res {
+                        .Ok(_) => {
+                            summary.pruned += 1u64
+                            summary.items.push(SweepItemReport {
+                                status: "pruned",
+                                conv_id: cand.conv_id.clone(),
+                                source_full: cand.full_path.clone(),
+                                archive_path: cand.archive_path.clone(),
+                                raw_bytes: cand.raw_bytes,
+                                archive_bytes: arch_bytes,
+                                error_msg: "",
+                            })
+                        },
+                        .Err(e) => {
+                            summary.errors += 1u64
+                            summary.items.push(SweepItemReport {
+                                status: "error",
+                                conv_id: cand.conv_id.clone(),
+                                source_full: cand.full_path.clone(),
+                                archive_path: cand.archive_path.clone(),
+                                raw_bytes: cand.raw_bytes,
+                                archive_bytes: arch_bytes,
+                                error_msg: e.kind.message(),
+                            })
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    summary
+}
+
+pub fn format_sweep_json(s: SweepSummary) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", s.mode)
+    w.field_str("harness", s.harness)
+    w.field_str("root_dir", s.root_dir)
+    w.field_str("out_dir", s.out_dir)
+    w.field_u64("min_age_hours", s.min_age_hours)
+    w.field_bool("prune_source", s.prune_source)
+    w.field_u64("discovered", s.discovered)
+    w.field_u64("eligible", s.eligible)
+    w.field_u64("archived", s.archived)
+    w.field_u64("verified", s.verified)
+    w.field_u64("pruned", s.pruned)
+    w.field_u64("skipped_active", s.skipped_active)
+    w.field_u64("skipped_up_to_date", s.skipped_up_to_date)
+    w.field_u64("skipped_changed", s.skipped_changed)
+    w.field_u64("errors", s.errors)
+    w.field_u64("raw_bytes_total", s.raw_bytes_total)
+    w.field_u64("archive_bytes_total", s.archive_bytes_total)
+    w.key("items")
+    w.begin_array()
+    for it in s.items {
+        w.begin_object()
+        w.field_str("status", it.status)
+        w.field_str("conv_id", it.conv_id)
+        w.field_str("source_full", it.source_full)
+        w.field_str("archive_path", it.archive_path)
+        w.field_u64("raw_bytes", it.raw_bytes)
+        w.field_u64("archive_bytes", it.archive_bytes)
+        w.field_str("error", it.error_msg)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish_bytes().into_vec()
+}
+
+pub fn format_sweep_text(s: SweepSummary) -> str {
+    let ratio = if s.archive_bytes_total > 0u64 {
+        s.raw_bytes_total.to_f64() / s.archive_bytes_total.to_f64()
+    } else {
+        0.0
+    }
+    "mode: ${s.mode} (harness=${s.harness}, min_age_hours=${std.text.show(s.min_age_hours)}, prune=${std.text.show(s.prune_source)})\nroot: ${s.root_dir}\nout:  ${s.out_dir}\ndiscovered=${std.text.show(s.discovered)} eligible=${std.text.show(s.eligible)} archived=${std.text.show(s.archived)} verified=${std.text.show(s.verified)} pruned=${std.text.show(s.pruned)}\nskipped: active=${std.text.show(s.skipped_active)} up_to_date=${std.text.show(s.skipped_up_to_date)} changed=${std.text.show(s.skipped_changed)} errors=${std.text.show(s.errors)}\nbytes: raw=${std.text.show(s.raw_bytes_total)} archive=${std.text.show(s.archive_bytes_total)} ratio=${std.text.show(ratio)}x\n"
+}

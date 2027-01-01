@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_CPU: "generic"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: tlog-linux-x86_64
+            bin: build/tlog
+          - os: macos-latest
+            asset: tlog-macos-arm64
+            bin: build/tlog
+          - os: windows-latest
+            asset: tlog-windows-x86_64.exe
+            bin: build/tlog.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install Blood (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          $dst = "$env:RUNNER_TEMP\blood"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $bloodExe = Get-ChildItem -Path $dst -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in archive" }
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            $cand = "C:\Program Files\LLVM\bin\clang.exe"
+            if (Test-Path $cand) { $clangPath = $cand } else { throw "clang.exe not found" }
+          } else {
+            $clangPath = $clang.Source
+          }
+          "BLOOD_CC=$clangPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $bloodExe.FullName --version
+
+      - name: Check, lint, test, and build release binary
+        shell: bash
+        run: |
+          blood check package.blood
+          blood lint package.blood
+          blood test --release package.blood
+          mkdir -p build dist
+          blood build tlog.main --release -o "${{ matrix.bin }}" package.blood
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python -m unittest discover -s tests -p "test_*.py" -v
+          else
+            python3 -m unittest discover -s tests -p "test_*.py" -v
+          fi
+          cp "${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          sha256sum tlog-linux-x86_64 tlog-macos-arm64 tlog-windows-x86_64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/tlog-linux-x86_64 dist/tlog-macos-arm64 dist/tlog-windows-x86_64.exe dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" --title "tlog $TAG" --generate-notes \
+              dist/tlog-linux-x86_64 dist/tlog-macos-arm64 dist/tlog-windows-x86_64.exe dist/SHA256SUMS.txt
+          fi

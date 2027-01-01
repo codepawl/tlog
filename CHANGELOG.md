@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0
+
+### Added
+
+- Built-in `tlog sweep` auto-archiver supporting `--harness antigravity|codex|claude|dir`, safe default `--dry-run`, `--min-age-hours` active-file guard, idempotent up-to-date skip, mandatory byte-exact `verify` + `inspect` before `--prune-source`, and pre-delete `lstat` TOCTOU verification.
+- Automated 3-OS GitHub Actions CI (`ci.yml`) and tag-triggered release workflow (`release.yml`) building and publishing `tlog-linux-x86_64`, `tlog-macos-arm64`, `tlog-windows-x86_64.exe`, and `SHA256SUMS.txt`.
+
 ## v0.1.0
 
 Initial public release of `tlog`, a single-file, byte-exact lossless archive and fast-query format for AI agent JSONL transcripts written in Blood `0.0.28` with vendored `libzstd 1.5.7`.

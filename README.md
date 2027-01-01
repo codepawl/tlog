@@ -4,12 +4,18 @@
 
 ## Install
 
-Download a single self-contained binary (`~1.5 MiB` macOS `arm64`, `~2.0 MiB` Windows `x86_64`, zero runtime dependencies) into your `PATH`:
+Download a single self-contained binary (`~1.5 MiB` macOS `arm64`, `~1.6 MiB` Linux `x86_64`, `~2.0 MiB` Windows `x86_64`, zero runtime dependencies) into your `PATH`:
 
 **macOS (`arm64`):**
 
 ```bash
 curl -fsSL https://github.com/codepawl/tlog/releases/latest/download/tlog-macos-arm64 -o ~/.local/bin/tlog && chmod +x ~/.local/bin/tlog
+```
+
+**Linux (`x86_64`):**
+
+```bash
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/codepawl/tlog/releases/latest/download/tlog-linux-x86_64 -o ~/.local/bin/tlog && chmod +x ~/.local/bin/tlog
 ```
 
 **Windows (`x86_64`, PowerShell):**
@@ -26,6 +32,26 @@ tlog inspect session.tlog                  # fast metadata + CRC check
 tlog query session.tlog -k "error" --raw | jq .
 tlog verify session.tlog session.jsonl
 tlog decode session.tlog                   # restores session.jsonl byte-for-byte
+```
+
+## Auto-archiving (`tlog sweep`)
+
+`tlog sweep` previews by default (`--dry-run`) and skips files modified within `--min-age-hours` (default `6`). Archives are always verified byte-for-byte (`verify` + `inspect`) before `--prune-source` can remove originals, with a pre-delete `lstat` TOCTOU guard:
+
+```bash
+# Preview settled sessions without writing anything
+tlog sweep --harness codex --min-age-hours 24
+tlog sweep --harness claude --min-age-hours 24
+tlog sweep --harness antigravity --min-age-hours 24
+
+# Archive + verify (keeps original .jsonl files)
+tlog sweep --harness codex --min-age-hours 24 --apply
+
+# Archive + verify + remove original .jsonl files after matching size/mtime
+tlog sweep --harness antigravity --min-age-hours 24 --apply --prune-source
+
+# Arbitrary directory (cron example: daily at 03:00)
+# 0 3 * * * ~/.local/bin/tlog sweep --harness codex --min-age-hours 24 --apply >> ~/.tlog-sweep.log 2>&1
 ```
 
 ## Why `.tlog`
@@ -79,7 +105,7 @@ Batch 1 highlights:
 ## CLI usage
 
 ```text
-tlog <encode|decode|append|compact|query|verify|inspect|train-dict|--version> [options]
+tlog <encode|decode|append|compact|query|verify|inspect|sweep|train-dict|--version> [options]
 
   encode     [full.jsonl] [out.tlog] [--full <path>] [--compact <path>] [-o|--out <archive.tlog>]
              [--conv <id>] [--dict <zdict>] [--block-steps N] [--block-cap BYTES] [--level N]
@@ -96,6 +122,9 @@ tlog <encode|decode|append|compact|query|verify|inspect|train-dict|--version> [o
   verify     [archive.tlog] [full.jsonl] [compact.jsonl] [--in <archive.tlog>]
              [--full <path>] [--compact <path>] [--dict <zdict>]
   inspect    [archive.tlog] [--in <archive.tlog>] [--json]
+  sweep      [root_dir] [--harness dir|antigravity|codex|claude] [--dir <path>]
+             [-o|--out-dir <path>] [--min-age-hours N] [--level N] [--pool-mode paged|solid]
+             [--no-pool] [--dry-run | --apply] [--prune-source] [--json]
   train-dict [jsonl_or_dir] [corpus.zdict] [--in <jsonl_or_dir>] [-o|--out <corpus.zdict>] [--size BYTES]
   --version  print tlog version
 ```

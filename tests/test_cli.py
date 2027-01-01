@@ -458,7 +458,7 @@ class TestTlogCli(unittest.TestCase):
     def test_version_and_ergonomic_positional_cli(self) -> None:
         for flag in ("--version", "-V", "version"):
             v = run_tlog([flag]).stdout.decode("utf-8").strip()
-            self.assertEqual(v, "tlog 0.1.0")
+            self.assertEqual(v, "tlog 0.2.0")
 
         l0 = dump_json({"step_index": 0, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "ergo_needle_0"})
         l1 = dump_json({"step_index": 1, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "ergo_needle_1"})
@@ -487,6 +487,78 @@ class TestTlogCli(unittest.TestCase):
         # Unknown flags and extra positional args must fail loudly.
         self.assertNotEqual(run_tlog(["inspect", str(arch), "-z"], check=False).returncode, 0)
         self.assertNotEqual(run_tlog(["inspect", str(arch), "extra_arg"], check=False).returncode, 0)
+
+    def test_sweep_dry_run_apply_idempotent_antigravity_and_prune(self) -> None:
+        codex_root = self.tmp_dir / "codex_sessions"
+        codex_file = codex_root / "2027" / "01" / "01" / "rollout-2027-01-01-00000000-0000-4000-8000-000000000099.jsonl"
+        codex_file.parent.mkdir(parents=True)
+        codex_data = dump_json({
+            "timestamp": "2027-01-01T00:00:00Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "text": "sweep_codex_ok"},
+        }) + b"\n"
+        codex_file.write_bytes(codex_data)
+
+        self.assertNotEqual(run_tlog(["sweep", str(codex_root), "--prune-source"], check=False).returncode, 0)
+        self.assertNotEqual(run_tlog(["sweep", str(codex_root), "--dry-run", "--apply"], check=False).returncode, 0)
+
+        active = json.loads(run_tlog(["sweep", str(codex_root), "--min-age-hours", "1", "--json"]).stdout)
+        self.assertEqual(active["skipped_active"], 1)
+        self.assertEqual(active["archived"], 0)
+        self.assertFalse((codex_root / ".tlog-archives").exists())
+
+        dry = json.loads(run_tlog(["sweep", str(codex_root), "--min-age-hours", "0", "--json"]).stdout)
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertEqual(dry["eligible"], 1)
+        self.assertEqual(dry["archived"], 0)
+        self.assertFalse((codex_root / ".tlog-archives").exists())
+
+        applied = json.loads(run_tlog(["sweep", str(codex_root), "--min-age-hours", "0", "--apply", "--json"]).stdout)
+        self.assertEqual(applied["archived"], 1)
+        self.assertEqual(applied["verified"], 1)
+        self.assertEqual(applied["pruned"], 0)
+        self.assertEqual(applied["errors"], 0)
+        self.assertTrue(codex_file.is_file())
+        codex_arch = Path(applied["items"][0]["archive_path"])
+        run_tlog(["verify", str(codex_arch), str(codex_file)])
+
+        rerun = json.loads(run_tlog(["sweep", str(codex_root), "--min-age-hours", "0", "--apply", "--json"]).stdout)
+        self.assertEqual(rerun["skipped_up_to_date"], 1)
+        self.assertEqual(rerun["archived"], 0)
+
+        ag_root = self.tmp_dir / "ag_brain"
+        ag_out = self.tmp_dir / "ag_out"
+        cid = "00000000-0000-4000-8000-000000000042"
+        logs_dir = ag_root / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        ag_full = dump_json({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "ag_full_sweep"}) + b"\n"
+        ag_comp = dump_json({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "ag_comp_sweep"}) + b"\n"
+        (logs_dir / "transcript_full.jsonl").write_bytes(ag_full)
+        (logs_dir / "transcript.jsonl").write_bytes(ag_comp)
+
+        pruned = json.loads(run_tlog([
+            "sweep",
+            "--harness", "antigravity",
+            "--dir", str(ag_root),
+            "--out-dir", str(ag_out),
+            "--min-age-hours", "0",
+            "--apply",
+            "--prune-source",
+            "--json",
+        ]).stdout)
+        self.assertEqual(pruned["archived"], 1)
+        self.assertEqual(pruned["verified"], 1)
+        self.assertEqual(pruned["pruned"], 1)
+        self.assertEqual(pruned["errors"], 0)
+        self.assertFalse((logs_dir / "transcript_full.jsonl").exists())
+        self.assertFalse((logs_dir / "transcript.jsonl").exists())
+
+        ag_arch = ag_out / f"{cid}.tlog"
+        dec_f = self.tmp_dir / "ag_dec_full.jsonl"
+        dec_c = self.tmp_dir / "ag_dec_comp.jsonl"
+        run_tlog(["decode", str(ag_arch), "--out-full", str(dec_f), "--out-compact", str(dec_c)])
+        self.assertEqual(dec_f.read_bytes(), ag_full)
+        self.assertEqual(dec_c.read_bytes(), ag_comp)
 
 
 if __name__ == "__main__":

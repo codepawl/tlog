@@ -1,9 +1,9 @@
 namespace tlog
 
-priv const TLOG_VERSION: str = "0.1.0"
+priv const TLOG_VERSION: str = "0.2.0"
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: tlog <encode|decode|append|compact|query|verify|inspect|train-dict|--version> [options]")
+    std.sys.Stdio.eprintln("usage: tlog <encode|decode|append|compact|query|verify|inspect|sweep|train-dict|--version> [options]")
     std.sys.Stdio.eprintln("  encode     [full.jsonl] [out.tlog] [--full <path>] [--compact <path>] [-o|--out <archive.tlog>] [--conv <id>] [--dict <zdict>] [--block-steps N] [--block-cap BYTES] [--level N] [--pool-mode paged|solid] [--no-pool]")
     std.sys.Stdio.eprintln("  decode     [archive.tlog] [out.jsonl] [--in <archive.tlog>] [-o|--out-full <path>] [--out-compact <path>] [--dict <zdict>]")
     std.sys.Stdio.eprintln("  append     [archive.tlog] [--in <archive.tlog>] (--full-line <json> | --full-file <path> | --stdin) [--compact-line <json> | --compact-file <path>] [--durable]")
@@ -11,6 +11,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  query      [dir_or_tlog] [--in <dir_or_tlog>] [--conv <id>] [--steps a..b] [--lines a..b] [--role r] [--type t] [--tool n] [-k|--keyword s] [--view full|compact] [-n|--limit N] [--offset N] [--dict <zdict>] [--json | --raw]")
     std.sys.Stdio.eprintln("  verify     [archive.tlog] [full.jsonl] [compact.jsonl] [--in <archive.tlog>] [--full <path>] [--compact <path>] [--dict <zdict>]")
     std.sys.Stdio.eprintln("  inspect    [archive.tlog] [--in <archive.tlog>] [--json]")
+    std.sys.Stdio.eprintln("  sweep      [root_dir] [--harness dir|antigravity|codex|claude] [--dir <path>] [-o|--out-dir <path>] [--min-age-hours N] [--level N] [--pool-mode paged|solid] [--no-pool] [--dry-run | --apply] [--prune-source] [--json]")
     std.sys.Stdio.eprintln("  train-dict [jsonl_or_dir] [corpus.zdict] [--in <jsonl_or_dir>] [-o|--out <corpus.zdict>] [--size BYTES]")
     std.sys.Stdio.eprintln("  --version  print tlog version")
 }
@@ -714,7 +715,90 @@ priv fn cmd_inspect(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { 
     }
 }
 
-priv fn dispatch() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+priv fn cmd_sweep(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
+    let cfg = tlog.sweep.SweepConfig {}
+    let saw_dry_run = false
+    let saw_apply = false
+    let as_json = false
+    let zstd_level: i32 = tlog.format.DEFAULT_ZSTD_LEVEL
+    let enable_pool = true
+    let pool_mode = tlog.codec.PoolMode.Solid
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--harness" {
+            cfg.harness = tlog.sweep.parse_harness(need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--dir" {
+            cfg.root_dir = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--out-dir" || a == "-o" {
+            cfg.out_dir = .Some(need_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--min-age-hours" {
+            cfg.min_age_hours = parse_u64_arg(a, need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--level" {
+            let lv = parse_u64_arg(a, need_val(args, i, a)?)?
+            if lv > 22u64 {
+                fail tlog.index.IndexError.InvalidArg { msg: "--level must be in 0..22" }
+            }
+            zstd_level = lv.to_i32()
+            i += 2u64
+        } else if a == "--pool-mode" {
+            pool_mode = parse_pool_mode(need_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--no-pool" {
+            enable_pool = false
+            i += 1u64
+        } else if a == "--dry-run" {
+            saw_dry_run = true
+            i += 1u64
+        } else if a == "--apply" {
+            saw_apply = true
+            i += 1u64
+        } else if a == "--prune-source" {
+            cfg.prune_source = true
+            i += 1u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail tlog.index.IndexError.InvalidArg { msg: "unknown flag for sweep: ${a}" }
+        } else if cfg.root_dir.is_none() {
+            cfg.root_dir = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail tlog.index.IndexError.InvalidArg { msg: "unexpected argument for sweep: ${a}" }
+        }
+    }
+
+    if saw_dry_run && saw_apply {
+        fail tlog.index.IndexError.InvalidArg { msg: "--dry-run and --apply are mutually exclusive" }
+    }
+    cfg.apply = saw_apply
+    cfg.encode_cfg = tlog.codec.EncodeConfig {
+        block_steps: tlog.format.DEFAULT_BLOCK_STEPS,
+        block_raw_cap: tlog.format.DEFAULT_BLOCK_RAW_CAP,
+        zstd_level: zstd_level,
+        enable_pool: enable_pool,
+        pool_mode: pool_mode,
+        use_v3_records: zstd_level > 0i32,
+    }
+    let summary = tlog.sweep.run_sweep(cfg)?
+    if as_json {
+        let out = tlog.sweep.format_sweep_json(summary)
+        let buf = std.bytes.Bytes.from_vec(move out)
+        buf.push_byte('\n')
+        std.sys.Stdio.write_out(buf.view_of()) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    } else {
+        let txt = tlog.sweep.format_sweep_text(summary)
+        std.sys.Stdio.write_out(std.bytes.of_str(txt)) catch { e => fail tlog.index.IndexError.Io { err: e } }
+    }
+}
+
+priv fn dispatch() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, tlog.zstd_ffi.ZstdNative } fails { tlog.index.IndexError } {
     let args = std.os.args()
     if args.len() < 1u64 {
         print_usage()
@@ -735,6 +819,8 @@ priv fn dispatch() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, tlog.zstd_ffi
         cmd_verify(args)?
     } else if sub == "inspect" {
         cmd_inspect(args)?
+    } else if sub == "sweep" {
+        cmd_sweep(args)?
     } else if sub == "train-dict" {
         cmd_train_dict(args)?
     } else if sub == "--version" || sub == "-V" || sub == "version" {
